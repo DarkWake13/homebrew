@@ -338,6 +338,7 @@ int LoadAndRun(const LoadOptions& opts) {
     }
 
     int final_rc = -1;
+    bool guest_crashed = false;
 #ifdef _WIN32
     GuestRunContext ctx{};
     ctx.mods = &mods;
@@ -354,6 +355,7 @@ int LoadAndRun(const LoadOptions& opts) {
 
         uint32_t exit_code = 0;
         if (ctx.crashed) {
+            guest_crashed = true;
             OBS_ERROR("loader", "guest crashed with SEH code 0x%08x", ctx.exception_code);
             final_rc = ctx.exit_code;
         } else if (platform::HasGuestExited(&exit_code)) {
@@ -370,11 +372,13 @@ int LoadAndRun(const LoadOptions& opts) {
              final_rc, thunks.used_slots);
 
     platform::ShutdownRuntimeShims();
-    thunks.Release();
-    for (auto it = mods.ordered.rbegin(); it != mods.ordered.rend(); ++it) {
-        UnmapImage(&(*it)->img);
+    if (!guest_crashed) {
+        thunks.Release();
+        for (auto it = mods.ordered.rbegin(); it != mods.ordered.rend(); ++it) {
+            UnmapImage(&(*it)->img);
+        }
+        UnmapImage(&exe_mod->img);
     }
-    UnmapImage(&exe_mod->img);
     obs::Shutdown();
     return final_rc;
 }

@@ -111,6 +111,90 @@ void WINAPI Hle_XMemQueryStats(XbsxMemoryStats* out) {
     out->gpu_va_next = 0;
 }
 
+void* WINAPI Hle_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect, uint64_t xmem_flags) {
+    (void)xmem_flags;
+    if (!addr && (alloc_type & MEM_COMMIT) && !(alloc_type & MEM_RESERVE)) {
+        alloc_type |= MEM_RESERVE;
+    }
+    return ::VirtualAlloc(addr, size, alloc_type, protect);
+}
+
+BOOL WINAPI Hle_XMemVirtualFree(void* addr, SIZE_T size, DWORD free_type, uint64_t xmem_flags) {
+    (void)xmem_flags;
+    return ::VirtualFree(addr, size, free_type);
+}
+
+SIZE_T WINAPI Hle_XMemVirtualQuery(const void* addr, MEMORY_BASIC_INFORMATION* buf, SIZE_T len) {
+    return ::VirtualQuery(addr, buf, len);
+}
+
+std::mutex g_phys_mu;
+std::unordered_map<ULONG_PTR, SIZE_T> g_phys_pages;
+ULONG_PTR g_next_phys_pfn = 0x100000ULL;
+
+BOOL WINAPI Hle_XMemAllocatePhysicalPages(DWORD flags, SIZE_T* num_pages, ULONG_PTR* page_array) {
+    (void)flags;
+    if (!num_pages || !page_array) return FALSE;
+    std::lock_guard<std::mutex> lk(g_phys_mu);
+    const SIZE_T n = *num_pages;
+    for (SIZE_T i = 0; i < n; ++i) {
+        page_array[i] = g_next_phys_pfn++;
+    }
+    if (n > 0) g_phys_pages[page_array[0]] = n;
+    return TRUE;
+}
+
+BOOL WINAPI Hle_XMemFreePhysicalPages(DWORD flags, SIZE_T num_pages, const ULONG_PTR* page_array) {
+    (void)flags; (void)num_pages;
+    if (!page_array) return TRUE;
+    std::lock_guard<std::mutex> lk(g_phys_mu);
+    if (num_pages > 0) g_phys_pages.erase(page_array[0]);
+    return TRUE;
+}
+
+void* WINAPI Hle_XMemMapPhysicalPages(void* va, SIZE_T num_pages, const ULONG_PTR* page_array) {
+    const SIZE_T bytes = num_pages * 65536ull;
+    if (!page_array) {
+        if (va && bytes > 0) ::VirtualFree(va, bytes, MEM_DECOMMIT);
+        return va;
+    }
+    void* p = ::VirtualAlloc(va, bytes, va ? MEM_COMMIT : (MEM_RESERVE | MEM_COMMIT), PAGE_READWRITE);
+    if (!p && va) {
+        p = ::VirtualAlloc(va, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    }
+    return p;
+}
+
+BOOL WINAPI Hle_XMemUnmapPhysicalPages(void* va, SIZE_T num_pages) {
+    if (!va || num_pages == 0) return TRUE;
+    return ::VirtualFree(va, num_pages * 65536ull, MEM_DECOMMIT);
+}
+
+BOOL WINAPI Hle_XMemGetWorkingSetStatistics(void* stats) {
+    if (stats) std::memset(stats, 0, 64);
+    return TRUE;
+}
+
+BOOL WINAPI Hle_XMemIsToolsMemAvailable() {
+    return FALSE;
+}
+
+HRESULT WINAPI Hle_XMemTransferMemory(void* dst, const void* src, SIZE_T bytes) {
+    if (dst && src && bytes > 0) std::memcpy(dst, src, bytes);
+    return S_OK;
+}
+
+std::atomic<uint64_t> g_psm_cookie{1};
+DWORD WINAPI Hle_RegisterAppNotify(void* cb, void* ctx, void** out_reg) {
+    (void)cb; (void)ctx;
+    if (out_reg) *out_reg = reinterpret_cast<void*>(static_cast<uintptr_t>(g_psm_cookie.fetch_add(1)));
+    return ERROR_SUCCESS;
+}
+
+void WINAPI Hle_UnregisterAppNotify(void* reg) {
+    (void)reg;
+}
+
 void WINAPI Hle_XSysQueryHostStats(double* out_cpu_pct, uint64_t* out_rss_bytes) {
     QueryHostCpuAndRam(out_cpu_pct, out_rss_bytes);
 }
@@ -578,13 +662,30 @@ void QueryHostCpuAndRam(double* out_cpu_pct, uint64_t* out_rss_bytes) {
 void RegisterKernelxAndWin32Shims() {
     RegisterHostKernelForwards();
 
-    // Console kernelx memory & telemetry APIs
-    RegisterHleExport("kernelx.dll", "XMemAlloc", reinterpret_cast<void*>(&Hle_XMemAlloc));
-    RegisterHleExport("kernelx.dll", "XMemFree", reinterpret_cast<void*>(&Hle_XMemFree));
-    RegisterHleExport("kernelx.dll", "XMemAllocDefault", reinterpret_cast<void*>(&Hle_XMemAlloc));
-    RegisterHleExport("kernelx.dll", "XMemFreeDefault", reinterpret_cast<void*>(&Hle_XMemFree));
+    // Console kernelx & xmem.dll memory + telemetry APIs
+    for (const char* mmod : {"kernelx.dll", "xmem.dll"}) {
+        RegisterHleExport(mmod, "XMemAlloc", reinterpret_cast<void*>(&Hle_XMemAlloc));
+        RegisterHleExport(mmod, "XMemFree", reinterpret_cast<void*>(&Hle_XMemFree));
+        RegisterHleExport(mmod, "XMemAllocDefault", reinterpret_cast<void*>(&Hle_XMemAlloc));
+        RegisterHleExport(mmod, "XMemFreeDefault", reinterpret_cast<void*>(&Hle_XMemFree));
+        RegisterHleExport(mmod, "XMemVirtualAlloc", reinterpret_cast<void*>(&Hle_XMemVirtualAlloc));
+        RegisterHleExport(mmod, "XMemVirtualFree", reinterpret_cast<void*>(&Hle_XMemVirtualFree));
+        RegisterHleExport(mmod, "XMemVirtualQuery", reinterpret_cast<void*>(&Hle_XMemVirtualQuery));
+        RegisterHleExport(mmod, "XMemAllocatePhysicalPages", reinterpret_cast<void*>(&Hle_XMemAllocatePhysicalPages));
+        RegisterHleExport(mmod, "XMemFreePhysicalPages", reinterpret_cast<void*>(&Hle_XMemFreePhysicalPages));
+        RegisterHleExport(mmod, "XMemMapPhysicalPages", reinterpret_cast<void*>(&Hle_XMemMapPhysicalPages));
+        RegisterHleExport(mmod, "XMemMapPhysicalPagesScatter", reinterpret_cast<void*>(&Hle_XMemMapPhysicalPages));
+        RegisterHleExport(mmod, "XMemUnmapPhysicalPages", reinterpret_cast<void*>(&Hle_XMemUnmapPhysicalPages));
+        RegisterHleExport(mmod, "XMemGetWorkingSetStatistics", reinterpret_cast<void*>(&Hle_XMemGetWorkingSetStatistics));
+        RegisterHleExport(mmod, "XMemIsToolsMemAvailable", reinterpret_cast<void*>(&Hle_XMemIsToolsMemAvailable));
+        RegisterHleExport(mmod, "XMemTransferMemory", reinterpret_cast<void*>(&Hle_XMemTransferMemory));
+    }
     RegisterHleExport("kernelx.dll", "XMemQueryStats", reinterpret_cast<void*>(&Hle_XMemQueryStats));
     RegisterHleExport("kernelx.dll", "XSysQueryHostStats", reinterpret_cast<void*>(&Hle_XSysQueryHostStats));
+    RegisterHleExport("kernelx.dll", "RegisterAppStateChangeNotification", reinterpret_cast<void*>(&Hle_RegisterAppNotify));
+    RegisterHleExport("kernelx.dll", "UnregisterAppStateChangeNotification", reinterpret_cast<void*>(&Hle_UnregisterAppNotify));
+    RegisterHleExport("kernelx.dll", "RegisterAppConstrainedChangeNotification", reinterpret_cast<void*>(&Hle_RegisterAppNotify));
+    RegisterHleExport("kernelx.dll", "UnregisterAppConstrainedChangeNotification", reinterpret_cast<void*>(&Hle_UnregisterAppNotify));
 
     // xgameruntime lifecycle (threaded XTaskQueue / XUser / XGameSave in hle_gdk_surfaces.cpp)
     RegisterHleExport("xgameruntime.dll", "XGameRuntimeInitialize", reinterpret_cast<void*>(&Hle_XGameRuntimeInitialize));

@@ -39,9 +39,11 @@ std::string NormalizeMod(std::string_view s) {
     if (r.size() < 4 || r.substr(r.size() - 4) != ".dll") {
         if (!r.empty() && r.find('.') == std::string::npos) r += ".dll";
     }
-    if (g_runtime_active.load(std::memory_order_acquire) &&
-        r.rfind("api-ms-win-core-", 0) == 0) {
-        return "kernel32.dll";
+    if (g_runtime_active.load(std::memory_order_acquire)) {
+        if (r.rfind("api-ms-win-core-com-", 0) == 0) return "ole32.dll";
+        if (r.rfind("api-ms-win-core-psm-appnotify-", 0) == 0) return "kernelx.dll";
+        if (r.rfind("ext-ms-win-rtcore-ntuser-", 0) == 0) return "user32.dll";
+        if (r.rfind("api-ms-win-core-", 0) == 0) return "kernel32.dll";
     }
     return r;
 }
@@ -51,6 +53,11 @@ const char* kConsoleModules[] = {
     "xgameruntime.dll",
     "d3d12_xs.dll",
     "xcrdapi.dll",
+    "xmem.dll",
+    "xg_xs.dll",
+    "acphal.dll",
+    "xapu.dll",
+    "chad.dll",
     "gameinput.dll",
     "xaudio2_9.dll",
     "bink2w64.dll",
@@ -60,6 +67,8 @@ const char* kRuntimeHostPassthroughDlls[] = {
     "kernel32.dll",  "kernelbase.dll",
     "user32.dll",    "gdi32.dll",    "imm32.dll",
     "advapi32.dll",  "ole32.dll",    "oleaut32.dll",
+    "combase.dll",   "winhttp.dll",  "mfplat.dll",
+    "mfreadwrite.dll",
     "shell32.dll",   "shlwapi.dll",  "winmm.dll",
     "ws2_32.dll",    "bcrypt.dll",   "crypt32.dll",
     "version.dll",   "hid.dll",      "setupapi.dll",
@@ -132,6 +141,12 @@ void RegisterHleExport(std::string_view module, std::string_view name, void* fn)
     g_hle[NormalizeMod(module)][std::string(name)] = fn;
 }
 
+void RegisterHleOrdinal(std::string_view module, uint16_t ordinal, void* fn) {
+    if (!fn || ordinal == 0) return;
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    g_hle[NormalizeMod(module)]["#" + std::to_string(ordinal)] = fn;
+}
+
 bool HasHleModule(std::string_view module) {
     std::lock_guard<std::mutex> lk(g_reg_mu);
     return g_hle.find(NormalizeMod(module)) != g_hle.end();
@@ -146,12 +161,15 @@ void* LookupHle(std::string_view module, std::string_view name, uint16_t ordinal
         if (!name.empty()) {
             auto jt = it->second.find(std::string(name));
             if (jt != it->second.end()) return jt->second;
+        } else if (ordinal != 0) {
+            auto jt = it->second.find("#" + std::to_string(ordinal));
+            if (jt != it->second.end()) return jt->second;
         }
     }
 #ifdef _WIN32
     // When full PE runtime is active, forward any un-overridden Win32 / DX / Audio /
     // Socket OS dependency cleanly to host system DLLs (xsocket.dll -> ws2_32.dll).
-    if (g_runtime_active.load(std::memory_order_acquire) && !name.empty()) {
+    if (g_runtime_active.load(std::memory_order_acquire) && (!name.empty() || ordinal != 0)) {
         std::string host_dll;
         if (norm == "xsocket.dll") {
             host_dll = "ws2_32.dll";
@@ -162,20 +180,33 @@ void* LookupHle(std::string_view module, std::string_view name, uint16_t ordinal
             HMODULE hm = ::GetModuleHandleA(host_dll.c_str());
             if (!hm) hm = ::LoadLibraryA(host_dll.c_str());
             if (hm) {
-                std::string nm(name);
-                if (FARPROC p = ::GetProcAddress(hm, nm.c_str())) {
+                std::string nm_keep;
+                LPCSTR sym = nullptr;
+                if (!name.empty()) {
+                    nm_keep.assign(name);
+                    sym = nm_keep.c_str();
+                } else {
+                    sym = reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(ordinal));
+                }
+                if (FARPROC p = ::GetProcAddress(hm, sym)) {
                     return reinterpret_cast<void*>(p);
                 }
             }
-            if (norm == "kernel32.dll") {
+            if (norm == "kernel32.dll" && !name.empty()) {
                 if (HMODULE kb = ::GetModuleHandleW(L"kernelbase.dll")) {
                     std::string nm(name);
                     if (FARPROC p = ::GetProcAddress(kb, nm.c_str())) return reinterpret_cast<void*>(p);
                 }
+            } else if (norm == "ole32.dll" && !name.empty()) {
+                HMODULE cb = ::GetModuleHandleW(L"combase.dll");
+                if (!cb) cb = ::LoadLibraryW(L"combase.dll");
+                if (cb) {
+                    std::string nm(name);
+                    if (FARPROC p = ::GetProcAddress(cb, nm.c_str())) return reinterpret_cast<void*>(p);
+                }
             }
         }
     }
-    (void)ordinal;
 #else
     (void)ordinal;
 #endif

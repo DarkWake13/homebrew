@@ -549,6 +549,113 @@ HRESULT WINAPI Hle_DStorageGetFactory(REFIID riid, void** ppv) {
     return S_OK;
 }
 
+// ============================================================================
+// xg_xs.dll / acphal.dll / xapu.dll / chad.dll — Clean-room console audio/tex
+// ============================================================================
+
+struct XbsxPadCom {
+    virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** ppv) {
+        if (!ppv) return E_POINTER;
+        *ppv = this;
+        AddRef();
+        return S_OK;
+    }
+    virtual ULONG STDMETHODCALLTYPE AddRef() { return ++ref_; }
+    virtual ULONG STDMETHODCALLTYPE Release() {
+        const ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    virtual uint64_t STDMETHODCALLTYPE S03() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S04() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S05() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S06() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S07() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S08() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S09() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S10() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S11() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S12() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S13() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S14() { return 0; }
+    virtual uint64_t STDMETHODCALLTYPE S15() { return 0; }
+    virtual ~XbsxPadCom() = default;
+    std::atomic<ULONG> ref_{1};
+};
+
+std::mutex g_apu_mu;
+std::unordered_map<void*, uint64_t> g_apu_allocs;
+
+HRESULT WINAPI Hle_XGCreateTextureComputer(const void* desc, void** out_comp) {
+    (void)desc;
+    if (!out_comp) return E_POINTER;
+    *out_comp = new XbsxPadCom{};
+    return S_OK;
+}
+
+uint32_t WINAPI Hle_XGSuggestSwizzleMode(const void* desc, uint32_t* out_mode) {
+    (void)desc;
+    if (out_mode) *out_mode = 0;
+    return 0;
+}
+
+HRESULT WINAPI Hle_AcpHalCreate(void** out_hal) {
+    if (!out_hal) return E_POINTER;
+    *out_hal = new XbsxPadCom{};
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_AcpHalAllocateShapeContexts(void* ctx) {
+    (void)ctx;
+    return S_OK;
+}
+
+void WINAPI Hle_AcpHalReleaseShapeContexts() {}
+
+HRESULT WINAPI Hle_ApuCreateHeap(uint32_t cached_bytes, uint32_t noncached_bytes) {
+    (void)cached_bytes; (void)noncached_bytes;
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_ApuAlloc(void** pp_va, void** pp_pa, uint32_t size, uint32_t align, uint32_t flags) {
+    (void)align; (void)flags;
+    if (!pp_va) return E_POINTER;
+    const SIZE_T sz = size ? size : 4096u;
+    void* p = ::VirtualAlloc(nullptr, sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) return E_OUTOFMEMORY;
+    *pp_va = p;
+    if (pp_pa) *pp_pa = p;
+    std::lock_guard<std::mutex> lk(g_apu_mu);
+    g_apu_allocs[p] = sz;
+    return S_OK;
+}
+
+void WINAPI Hle_ApuFree(void* p) {
+    if (!p) return;
+    bool owned = false;
+    {
+        std::lock_guard<std::mutex> lk(g_apu_mu);
+        owned = (g_apu_allocs.erase(p) > 0);
+    }
+    if (owned) ::VirtualFree(p, 0, MEM_RELEASE);
+}
+
+BOOL WINAPI Hle_ApuIsVirtualAddressValid(const void* p) {
+    std::lock_guard<std::mutex> lk(g_apu_mu);
+    return g_apu_allocs.find(const_cast<void*>(p)) != g_apu_allocs.end() ? TRUE : FALSE;
+}
+
+uint32_t WINAPI Hle_ApuMapVirtualAddress(const void* p) {
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) & 0xFFFFFFFFu);
+}
+
+void* WINAPI Hle_ApuMapApuAddress(uint32_t apu_addr) {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(apu_addr));
+}
+
+HRESULT WINAPI Hle_RetOk0() { return S_OK; }
+uint32_t WINAPI Hle_RetZero() { return 0; }
+
 } // namespace
 
 void RegisterGdkAndAudioShims() {
@@ -600,10 +707,39 @@ void RegisterGdkAndAudioShims() {
     // xcrdapi
     RegisterHleExport("xcrdapi.dll", "DStorageGetFactory", reinterpret_cast<void*>(&Hle_DStorageGetFactory));
 
-    // xaudio2_9 / redist
+    // xaudio2_9 / redist (also ordinal #1 = XAudio2Create)
     RegisterHleExport("xaudio2_9.dll", "XAudio2Create", reinterpret_cast<void*>(&Hle_XAudio2Create));
     RegisterHleExport("xaudio2_9.dll", "XAudio2CreateWithVersionInfo", reinterpret_cast<void*>(&Hle_XAudio2Create));
+    RegisterHleOrdinal("xaudio2_9.dll", 1, reinterpret_cast<void*>(&Hle_XAudio2Create));
     RegisterHleExport("xaudio2_9redist.dll", "XAudio2Create", reinterpret_cast<void*>(&Hle_XAudio2Create));
+    RegisterHleOrdinal("xaudio2_9redist.dll", 1, reinterpret_cast<void*>(&Hle_XAudio2Create));
+
+    // xg_xs / acphal / xapu / chad
+    RegisterHleExport("xg_xs.dll", "XGCreateTextureComputer", reinterpret_cast<void*>(&Hle_XGCreateTextureComputer));
+    RegisterHleExport("xg_xs.dll", "XGSuggestSwizzleMode", reinterpret_cast<void*>(&Hle_XGSuggestSwizzleMode));
+
+    RegisterHleExport("acphal.dll", "AcpHalCreate", reinterpret_cast<void*>(&Hle_AcpHalCreate));
+    RegisterHleExport("acphal.dll", "AcpHalAllocateShapeContexts", reinterpret_cast<void*>(&Hle_AcpHalAllocateShapeContexts));
+    RegisterHleExport("acphal.dll", "AcpHalReleaseShapeContexts", reinterpret_cast<void*>(&Hle_AcpHalReleaseShapeContexts));
+    RegisterHleExport("acphal.dll", "ApuCreateHeap", reinterpret_cast<void*>(&Hle_ApuCreateHeap));
+    RegisterHleExport("acphal.dll", "ApuAlloc", reinterpret_cast<void*>(&Hle_ApuAlloc));
+    RegisterHleExport("acphal.dll", "ApuFree", reinterpret_cast<void*>(&Hle_ApuFree));
+    RegisterHleExport("acphal.dll", "ApuIsVirtualAddressValid", reinterpret_cast<void*>(&Hle_ApuIsVirtualAddressValid));
+    RegisterHleExport("acphal.dll", "ApuMapVirtualAddress", reinterpret_cast<void*>(&Hle_ApuMapVirtualAddress));
+    RegisterHleExport("acphal.dll", "ApuMapApuAddress", reinterpret_cast<void*>(&Hle_ApuMapApuAddress));
+
+    for (const char* fn : {"XApuConnect", "XApuEnqueueCommand", "XApuDequeueResult"}) {
+        RegisterHleExport("xapu.dll", fn, reinterpret_cast<void*>(&Hle_RetOk0));
+    }
+    RegisterHleExport("xapu.dll", "XApuDisconnect", reinterpret_cast<void*>(&Hle_RetZero));
+    RegisterHleExport("xapu.dll", "XApuGetResultCount", reinterpret_cast<void*>(&Hle_RetZero));
+
+    for (const char* fn : {"XDspActivate", "XDspConnectWithMaximumStreamLimit", "XDspSubmitCommand"}) {
+        RegisterHleExport("chad.dll", fn, reinterpret_cast<void*>(&Hle_RetOk0));
+    }
+    for (const char* fn : {"XDspDeactivate", "XDspDisconnect"}) {
+        RegisterHleExport("chad.dll", fn, reinterpret_cast<void*>(&Hle_RetZero));
+    }
 
     // bink2w64
     RegisterHleExport("bink2w64.dll", "BinkOpen", reinterpret_cast<void*>(&Hle_BinkOpen));

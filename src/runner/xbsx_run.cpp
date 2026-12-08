@@ -6,6 +6,7 @@
 #include "vfs/vfs.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
@@ -100,6 +101,15 @@ int main(int argc, char** argv) {
             continue;  // Americas Launcher runner verb
         } else if (arg == "--execute") {
             continue;  // Americas Launcher execution verb
+        } else if (arg.rfind("--console=", 0) == 0 || (arg == "--console" && i + 1 < argc)) {
+            const std::string val = (arg == "--console") ? argv[++i] : arg.substr(10);
+            if (val == "series-s" || val == "s") {
+                if (cfg.streaming_budget_mb > 1024) cfg.streaming_budget_mb = 1024;
+                if (cfg.width == 2560 && cfg.height == 1440) {
+                    cfg.width = 1920;
+                    cfg.height = 1080;
+                }
+            }
         } else if (arg == "-h" || arg == "--help") {
             PrintUsage(argv[0]);
             return 0;
@@ -158,5 +168,9 @@ int main(int argc, char** argv) {
     std::printf("[xbsx_run] exited with code %d (logs: %s/session.jsonl)\n",
                 rc, opts.log_dir.c_str());
     std::fflush(stdout);
+    std::fflush(stderr);
+    if (rc != 0) {
+        std::_Exit(rc);
+    }
     return rc;
 }

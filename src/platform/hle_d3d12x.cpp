@@ -1869,11 +1869,34 @@ HRESULT WINAPI Hle_D3D12XsCheckRayTracingSupport(void* dev, uint32_t* out_dxr_ti
     return S_OK;
 }
 
+HRESULT WINAPI Hle_D3D12XboxCreateDevice(IUnknown* adapter, const void* params,
+                                         REFIID riid, void** ppv) {
+    (void)adapter;
+    (void)params;
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    auto& s = GetState();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.InitLocked() || !s.device) return E_FAIL;
+    const HRESULT hr = s.device->QueryInterface(riid, ppv);
+    OBS_INFO("d3d12_xs", "D3D12XboxCreateDevice -> hr=0x%08lx (%s)",
+             static_cast<unsigned long>(hr), s.stats.gpu_name);
+    return hr;
+}
+
+HRESULT WINAPI Hle_D3D12ConfigureVirtualMemoryX(const void* desc) {
+    (void)desc;
+    OBS_INFO("d3d12_xs", "D3D12ConfigureVirtualMemoryX -> S_OK");
+    return S_OK;
+}
+
 } // namespace
 
 void RegisterD3D12XsShims() {
     RegisterHleExport("d3d12_xs.dll", "D3D12XsCreateDevice", reinterpret_cast<void*>(&Hle_D3D12XsCreateDevice));
-    RegisterHleExport("d3d12_xs.dll", "D3D12CreateDeviceX", reinterpret_cast<void*>(&Hle_D3D12XsCreateDevice));
+    RegisterHleExport("d3d12_xs.dll", "D3D12CreateDeviceX", reinterpret_cast<void*>(&Hle_D3D12XboxCreateDevice));
+    RegisterHleExport("d3d12_xs.dll", "D3D12XboxCreateDevice", reinterpret_cast<void*>(&Hle_D3D12XboxCreateDevice));
+    RegisterHleExport("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX", reinterpret_cast<void*>(&Hle_D3D12ConfigureVirtualMemoryX));
     RegisterHleExport("d3d12_xs.dll", "D3D12XsDestroyDevice", reinterpret_cast<void*>(&Hle_D3D12XsDestroyDevice));
     RegisterHleExport("d3d12_xs.dll", "D3D12XsBeginFrame", reinterpret_cast<void*>(&Hle_D3D12XsBeginFrame));
     RegisterHleExport("d3d12_xs.dll", "D3D12XsCompileRdna2Shader", reinterpret_cast<void*>(&Hle_D3D12XsCompileRdna2Shader));

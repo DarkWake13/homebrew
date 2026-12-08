@@ -703,6 +703,7 @@ bool PollMergedGamepadState(uint32_t port, XbsxGamepadState* out) {
 
 void RegisterInputShims() {
     RegisterHleExport("gameinput.dll", "GameInputCreate", reinterpret_cast<void*>(&Hle_GameInputCreate));
+    RegisterHleOrdinal("gameinput.dll", 1, reinterpret_cast<void*>(&Hle_GameInputCreate));
     RegisterHleExport("gameinput.dll", "XbsxGetGamepadState", reinterpret_cast<void*>(&Hle_XbsxGetGamepadState));
     RegisterHleExport("kernelx.dll", "XbsxGetGamepadState", reinterpret_cast<void*>(&Hle_XbsxGetGamepadState));
 

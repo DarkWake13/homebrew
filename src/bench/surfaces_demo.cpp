@@ -243,6 +243,30 @@ int main() {
               "kernelx!SetThreadAffinityMask virtualization exported");
         check(platform::LookupHle("user32.dll", "GetAsyncKeyState", 0) != nullptr,
               "user32!GetAsyncKeyState runtime passthrough resolved");
+        check(platform::LookupHle("xmem.dll", "XMemAlloc", 0) != nullptr,
+              "xmem!XMemAlloc exported");
+        check(platform::LookupHle("xmem.dll", "XMemVirtualAlloc", 0) != nullptr,
+              "xmem!XMemVirtualAlloc exported");
+        check(platform::LookupHle("d3d12_xs.dll", "D3D12XboxCreateDevice", 0) != nullptr,
+              "d3d12_xs!D3D12XboxCreateDevice exported");
+        check(platform::LookupHle("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX", 0) != nullptr,
+              "d3d12_xs!D3D12ConfigureVirtualMemoryX exported");
+        check(platform::LookupHle("ws2_32.dll", "", 115) != nullptr,
+              "ws2_32!#115 (WSAStartup) ordinal passthrough resolved");
+        check(platform::LookupHle("gameinput.dll", "", 1) != nullptr,
+              "gameinput!#1 ordinal exported");
+        check(platform::LookupHle("xaudio2_9.dll", "", 1) != nullptr,
+              "xaudio2_9!#1 ordinal exported");
+        check(platform::LookupHle("api-ms-win-core-com-l1-1-0.dll", "CoInitializeEx", 0) != nullptr,
+              "api-ms-win-core-com!CoInitializeEx forwarded");
+        check(platform::LookupHle("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "CreateWindowExA", 0) != nullptr,
+              "ext-ms-win-rtcore-ntuser-window!CreateWindowExA forwarded");
+        check(platform::LookupHle("winhttp.dll", "WinHttpOpen", 0) != nullptr,
+              "winhttp!WinHttpOpen forwarded");
+        check(platform::LookupHle("xg_xs.dll", "XGCreateTextureComputer", 0) != nullptr,
+              "xg_xs!XGCreateTextureComputer exported");
+        check(platform::LookupHle("acphal.dll", "ApuAlloc", 0) != nullptr,
+              "acphal!ApuAlloc exported");
 
         using PfnCreateDev = HRESULT (WINAPI*)(const void*, void**);
         using PfnDestroyDev = void (WINAPI*)(void*);

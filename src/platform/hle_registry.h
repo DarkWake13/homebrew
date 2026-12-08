@@ -39,6 +39,7 @@ void* LookupHle(std::string_view module, std::string_view name, uint16_t ordinal
 
 // Register one HLE export into a module bucket (creating it if needed).
 void RegisterHleExport(std::string_view module, std::string_view name, void* fn);
+void RegisterHleOrdinal(std::string_view module, uint16_t ordinal, void* fn);
 
 // Query the active runtime configuration.
 const RuntimeConfig& GetRuntimeConfig();
