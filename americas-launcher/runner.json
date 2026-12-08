@@ -1,7 +1,7 @@
 {
-  "id": "xbsx-clean-room",
-  "name": "XBSX Clean-Room Runner",
-  "gitUrl": "<your-clean-room-repo-or-local-path>",
+  "id": "homebrew",
+  "name": "Homebrew (XBSX Clean-Room)",
+  "gitUrl": "https://github.com/DarkWake13/homebrew.git",
   "dependencies": [
     {
       "name": "Git",
@@ -16,9 +16,9 @@
   ],
   "buildCommands": [
     "cmake -B build -S src",
-    "cmake --build build --config Release --target xbsx_run xbsx_bench"
+    "cmake --build build --config Release --target xbsx_run"
   ],
   "exe": "build\\Release\\xbsx_run.exe",
-  "launchArgs": "run \"{gameExe}\" --execute --game-dir=\"{gameFolder}\" --pso-cache=pso-cache --controls=controls.ini --config=xbsx_config.ini",
-  "notes": "Clean-room Series X|S userspace runner. Configure quality, resolution, memory budgets, FPS cap, ray tracing, and controls via xbsx_config.ini / controls.ini / XBSX_* env vars / CLI flags."
+  "launchArgs": "run \"{gameExe}\" --execute --pso-cache=pso-cache --controls=controls.ini --config=xbsx_config.ini",
+  "notes": "Clean-room Series X|S userspace runner. Supports Americas Launcher Custom Runners URL (`cargo build --release` -> `target\\release\\victory.exe`) or direct CMake (`build\\Release\\xbsx_run.exe`)."
 }

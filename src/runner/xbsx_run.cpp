@@ -58,27 +58,45 @@ int main(int argc, char** argv) {
 
     platform::EmuConfig cfg;
     std::string explicit_config_path;
+    std::string first_non_flag_path;
     std::string save_config_path;
     bool show_only = false;
 
-    // First pass: find explicit --config= if given
+    // First pass: find explicit --config= and target EXE/folder for config auto-discovery
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg.rfind("--config=", 0) == 0) explicit_config_path = arg.substr(9);
+        if (arg.rfind("--config=", 0) == 0) {
+            explicit_config_path = arg.substr(9);
+        } else if (arg == "run" && first_non_flag_path.empty()) {
+            continue;
+        } else if (arg.rfind("--", 0) != 0 && first_non_flag_path.empty()) {
+            first_non_flag_path = arg;
+        }
     }
 
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!explicit_config_path.empty()) {
         platform::LoadConfigIni(explicit_config_path, &cfg);
-    } else if (fs::exists("xbsx_config.ini", ec)) {
-        platform::LoadConfigIni("xbsx_config.ini", &cfg);
+    } else {
+        if (!first_non_flag_path.empty()) {
+            const fs::path target_dir = fs::is_directory(first_non_flag_path, ec)
+                                            ? fs::path(first_non_flag_path)
+                                            : fs::path(first_non_flag_path).parent_path();
+            const fs::path game_ini = target_dir / "xbsx_config.ini";
+            if (!target_dir.empty() && fs::exists(game_ini, ec)) {
+                platform::LoadConfigIni(game_ini.string(), &cfg);
+            }
+        }
+        if (fs::exists("xbsx_config.ini", ec)) {
+            platform::LoadConfigIni("xbsx_config.ini", &cfg);
+        }
     }
     platform::ApplyEnvironmentConfig(&cfg);
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (i == 1 && arg == "run") {
+        if (arg == "run" && opts.game_dir.empty()) {
             continue;  // Americas Launcher runner verb
         } else if (arg == "--execute") {
             continue;  // Americas Launcher execution verb

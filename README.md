@@ -43,17 +43,23 @@ and [`SOURCES.md`](SOURCES.md) for the provenance log every fact here traces to.
 | [`research/04-architecture-and-roadmap.md`](research/04-architecture-and-roadmap.md) | Proposed architecture + a clean bring-up path |
 | [`research/05-observability.md`](research/05-observability.md) | Logging, metrics, validation & crash handling (build first) |
 | [`research/06-reference-implementations.md`](research/06-reference-implementations.md) | Lessons from XSEmu / vkd3d-proton / dxil-spirv (+ corrections) |
-| [`src/`](src/) | Code scaffold — observability module stubbed (build-first) |
+| [`src/`](src/) | Clean-room C++ compatibility layer (`xbsx_run`, HLE runtime, RDNA2->DXIL shader translator) |
+| [`americas-launcher/runner.json`](americas-launcher/runner.json) | Runner manifest for `isaac-btw/AmericasLauncher` |
 
-## Status
+## Building & Americas Launcher Setup
 
-Code scaffolding started — the **observability** subsystem (component #0) is
-stubbed under [`src/`](src/); **not yet compiled** (no toolchain/GDK installed).
-This build targets **one specific host**
-(see [`TARGET-SPEC.md`](TARGET-SPEC.md)), not arbitrary PCs. Next concrete step is the clean bring-up
-harness described in `04-architecture-and-roadmap.md` (§"Bring-up path") — a
-**self-authored GDK test app** as the first binary the loader targets, so the
-whole stack is validated against something we own and understand before any
-real game is involved.
+### Option A — Americas Launcher (`Settings > Custom Runners`)
+1. Open **Americas Launcher → Settings → Custom Runners**.
+2. Paste `https://github.com/DarkWake13/homebrew` (no trailing `.git`).
+3. Ensure **CMake** (`winget install Kitware.CMake`) and **Visual Studio C++ Build Tools** (plus Rust/Cargo if installed by Americas Launcher) are present. `cargo build --release` triggers `build.rs` → CMake `Release` build of `xbsx_run.exe` and outputs `target\release\victory.exe`.
 
-_Last updated: 2026-12-06_
+### Option B — Direct CMake Build & CLI Usage
+```powershell
+cmake -B build -S src
+cmake --build build --config Release --target xbsx_run
+.\build\Release\xbsx_run.exe run "<path-to-game.exe>" --execute
+```
+
+Configure resolution, FPS cap, memory/VRAM budgets, upscaler, ray tracing, HUD/perf telemetry (`xbsx-logs/perf.jsonl` + `session.jsonl`), and `controls.ini` via CLI flags, `XBSX_*` env vars, or `xbsx_config.ini` (see `--help`).
+
+_Last updated: 2026-12-08_
