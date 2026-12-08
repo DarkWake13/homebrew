@@ -250,6 +250,15 @@ int main() {
               "user32!GetAsyncKeyState runtime passthrough resolved");
         check(platform::LookupHle("xmem.dll", "XMemAlloc", 0) != nullptr,
               "xmem!XMemAlloc exported");
+        {
+            using PfnXMemVA = void* (WINAPI*)(void*, SIZE_T, DWORD, DWORD, uint64_t);
+            using PfnXMemVF = BOOL (WINAPI*)(void*, SIZE_T, DWORD, uint64_t);
+            auto xva = reinterpret_cast<PfnXMemVA>(platform::LookupHle("xmem.dll", "XMemVirtualAlloc", 0));
+            auto xvf = reinterpret_cast<PfnXMemVF>(platform::LookupHle("xmem.dll", "XMemVirtualFree", 0));
+            void* arena = xva ? xva(nullptr, 0x600000000ULL, 0x20402000u, 0x21u, 0) : nullptr;
+            check(arena != nullptr, "xmem!XMemVirtualAlloc handles Xbox MEM_LARGE_PAGES|MEM_PHYSICAL|prot 0x21");
+            if (arena && xvf) xvf(arena, 0, MEM_RELEASE, 0);
+        }
         check(platform::LookupHle("xmem.dll", "XMemVirtualAlloc", 0) != nullptr,
               "xmem!XMemVirtualAlloc exported");
         check(platform::LookupHle("d3d12_xs.dll", "D3D12XboxCreateDevice", 0) != nullptr,

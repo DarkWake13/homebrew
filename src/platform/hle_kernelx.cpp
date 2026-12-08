@@ -111,6 +111,39 @@ void WINAPI Hle_XMemQueryStats(XbsxMemoryStats* out) {
     out->gpu_va_next = 0;
 }
 
+DWORD NormalizeWin32Protect(DWORD protect, bool commit_phase) {
+    DWORD base = protect & 0xFFu;
+    DWORD clean_base = PAGE_READWRITE;
+    // If exactly one standard Win32 PAGE_* bit is set, preserve it directly;
+    // otherwise resolve multi-bit / Xbox-extended masks cleanly.
+    if (base != 0 && (base & (base - 1u)) == 0u &&
+        (base & (PAGE_NOACCESS | PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                 PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                 PAGE_EXECUTE_WRITECOPY)) != 0u) {
+        clean_base = base;
+    } else if (base & PAGE_EXECUTE_READWRITE) {
+        clean_base = PAGE_EXECUTE_READWRITE;
+    } else if ((base & PAGE_EXECUTE_READ) && (base & PAGE_READWRITE)) {
+        clean_base = PAGE_EXECUTE_READWRITE;
+    } else if (base & PAGE_READWRITE) {
+        clean_base = PAGE_READWRITE;
+    } else if (base & PAGE_READONLY) {
+        clean_base = PAGE_READONLY;
+    } else if (base & PAGE_NOACCESS) {
+        clean_base = PAGE_NOACCESS;
+    } else if (base & PAGE_EXECUTE_READ) {
+        clean_base = PAGE_EXECUTE_READ;
+    } else if (base & PAGE_EXECUTE) {
+        clean_base = PAGE_EXECUTE_READWRITE;
+    }
+
+    DWORD win_prot = clean_base;
+    if (commit_phase) {
+        win_prot |= (protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE));
+    }
+    return win_prot;
+}
+
 void* SanitizeAndVirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect, const char* tag) {
     constexpr DWORD kAllowedAlloc =
         MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO | MEM_TOP_DOWN | MEM_WRITE_WATCH;
@@ -120,12 +153,7 @@ void* SanitizeAndVirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD p
         win_alloc |= MEM_RESERVE;
     }
 
-    DWORD base_prot = protect & 0xFFu;
-    if (base_prot == 0) base_prot = PAGE_READWRITE;
-    DWORD win_prot = base_prot;
-    if (win_alloc & MEM_COMMIT) {
-        win_prot |= (protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE));
-    }
+    const DWORD win_prot = NormalizeWin32Protect(protect, (win_alloc & MEM_COMMIT) != 0);
 
     void* p = ::VirtualAlloc(addr, size, win_alloc, win_prot);
     if (!p && addr && (win_alloc == MEM_COMMIT)) {
@@ -140,6 +168,24 @@ void* SanitizeAndVirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD p
                  p, static_cast<unsigned long>(err));
     }
     return p;
+}
+
+BOOL WINAPI Hle_VirtualProtect(void* addr, SIZE_T size, DWORD new_prot, DWORD* old_prot) {
+    DWORD dummy_old = 0;
+    DWORD* op = old_prot ? old_prot : &dummy_old;
+    if (::VirtualProtect(addr, size, new_prot, op)) return TRUE;
+    if (::GetLastError() == ERROR_INVALID_PARAMETER) {
+        const DWORD clean_prot = NormalizeWin32Protect(new_prot, true);
+        const BOOL ok = ::VirtualProtect(addr, size, clean_prot, op);
+        if (!ok) {
+            OBS_WARN("xmem", "VirtualProtectFallback(addr=%p size=0x%llx rawProt=0x%lx->0x%lx) failed err=%lu",
+                     addr, static_cast<unsigned long long>(size),
+                     static_cast<unsigned long>(new_prot), static_cast<unsigned long>(clean_prot),
+                     static_cast<unsigned long>(::GetLastError()));
+        }
+        return ok;
+    }
+    return FALSE;
 }
 
 void* WINAPI Hle_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect, uint64_t xmem_flags) {
@@ -699,10 +745,13 @@ void QueryHostCpuAndRam(double* out_cpu_pct, uint64_t* out_rss_bytes) {
 void RegisterKernelxAndWin32Shims() {
     RegisterHostKernelForwards();
 
-    // Wrap VirtualAlloc to sanitize Xbox-specific MEM_*/PAGE_* flags on fallback
+    // Wrap VirtualAlloc & VirtualProtect to sanitize Xbox-specific MEM_*/PAGE_* flags on fallback
     RegisterHleExport("kernel32.dll", "VirtualAlloc", reinterpret_cast<void*>(&Hle_VirtualAlloc));
     RegisterHleExport("kernelbase.dll", "VirtualAlloc", reinterpret_cast<void*>(&Hle_VirtualAlloc));
     RegisterHleExport("kernelx.dll", "VirtualAlloc", reinterpret_cast<void*>(&Hle_VirtualAlloc));
+    RegisterHleExport("kernel32.dll", "VirtualProtect", reinterpret_cast<void*>(&Hle_VirtualProtect));
+    RegisterHleExport("kernelbase.dll", "VirtualProtect", reinterpret_cast<void*>(&Hle_VirtualProtect));
+    RegisterHleExport("kernelx.dll", "VirtualProtect", reinterpret_cast<void*>(&Hle_VirtualProtect));
 
     // Console kernelx & xmem.dll memory + telemetry APIs
     for (const char* mmod : {"kernelx.dll", "xmem.dll"}) {
