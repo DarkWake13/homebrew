@@ -1,0 +1,19 @@
+# Clean-room XBSX Runner — ignored local outputs, builds, and non-runner notes
+build/
+out/
+.vs/
+*-logs/
+xbsx-logs/
+pso-cache/
+pso-cache*/
+*.ini
+*.exe
+*.dll
+*.pdb
+*.lib
+*.obj
+*.ilk
+*.exp
+
+# Runner-only push for now (uncomment/remove to track research notes & testdata)
+research/

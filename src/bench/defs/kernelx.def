@@ -1,0 +1,9 @@
+LIBRARY kernelx.dll
+EXPORTS
+    XMemAlloc
+    XMemFree
+    XMemAllocDefault
+    XMemFreeDefault
+    XMemQueryStats
+    XSysQueryHostStats
+    XbsxGetGamepadState

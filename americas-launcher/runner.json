@@ -1,0 +1,24 @@
+{
+  "id": "xbsx-clean-room",
+  "name": "XBSX Clean-Room Runner",
+  "gitUrl": "<your-clean-room-repo-or-local-path>",
+  "dependencies": [
+    {
+      "name": "Git",
+      "wingetId": "Git.Git",
+      "check": "command:git"
+    },
+    {
+      "name": "CMake",
+      "wingetId": "Kitware.CMake",
+      "check": "command:cmake"
+    }
+  ],
+  "buildCommands": [
+    "cmake -B build -S src",
+    "cmake --build build --config Release --target xbsx_run xbsx_bench"
+  ],
+  "exe": "build\\Release\\xbsx_run.exe",
+  "launchArgs": "run \"{gameExe}\" --execute --game-dir=\"{gameFolder}\" --pso-cache=pso-cache --controls=controls.ini --config=xbsx_config.ini",
+  "notes": "Clean-room Series X|S userspace runner. Configure quality, resolution, memory budgets, FPS cap, ray tracing, and controls via xbsx_config.ini / controls.ini / XBSX_* env vars / CLI flags."
+}

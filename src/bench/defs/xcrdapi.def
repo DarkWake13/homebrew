@@ -1,0 +1,6 @@
+LIBRARY xcrdapi.dll
+EXPORTS
+    DStorageSetConfiguration
+    XStorageOpenFile
+    XStorageRead
+    XStorageCloseFile

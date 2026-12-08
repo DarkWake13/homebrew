@@ -1,0 +1,7 @@
+LIBRARY xgameruntime.dll
+EXPORTS
+    XGameRuntimeInitialize
+    XGameRuntimeUninitialize
+    XSystemGetConsoleType
+    XTaskQueueCreate
+    XTaskQueueCloseHandle

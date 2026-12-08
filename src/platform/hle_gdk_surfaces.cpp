@@ -1,0 +1,639 @@
+// platform/hle_gdk_surfaces.cpp — Extended clean-room console HLE surfaces:
+//   - xgameruntime: real threaded XTaskQueue, XAsyncBlock engine, XUser offline profile,
+//                   VFS-backed XGameSave containers/blobs, XPackage, XSystem
+//   - xcrdapi     : DStorageGetFactory clean-room COM factory over VFS + memory
+//   - xaudio2_9   : native Windows XAudio2_9 forwarding (XAudio2Create)
+//   - bink2w64    : safe video playback stubs
+//   - kernelx     : 7-core console affinity virtualization + XMem auxiliary hooks
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <unknwn.h>
+
+#include "platform/hle_registry.h"
+#include "observability/trace.h"
+#include "vfs/vfs.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace platform {
+namespace {
+
+// ============================================================================
+// XTaskQueue & XAsyncBlock Engine
+// ============================================================================
+
+struct QueuedWorkItem {
+    void (CALLBACK* cb)(void* context, bool canceled) = nullptr;
+    void*    ctx = nullptr;
+    uint32_t port = 0;  // 0 = work, 1 = completion
+};
+
+struct XTaskQueueObj {
+    std::atomic<uint32_t>   refs{1};
+    uint32_t                work_mode = 0;
+    uint32_t                comp_mode = 0;
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::queue<QueuedWorkItem> auto_q;
+    std::queue<QueuedWorkItem> manual_work_q;
+    std::queue<QueuedWorkItem> manual_comp_q;
+    bool                    terminated = false;
+    std::thread             worker;
+
+    XTaskQueueObj(uint32_t wm, uint32_t cm) : work_mode(wm), comp_mode(cm) {
+        if (wm != 2 || cm != 2) {
+            worker = std::thread([this]() { WorkerLoop(); });
+        }
+    }
+
+    ~XTaskQueueObj() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            terminated = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    void WorkerLoop() {
+        for (;;) {
+            QueuedWorkItem item{};
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return terminated || !auto_q.empty(); });
+                if (terminated && auto_q.empty()) return;
+                item = auto_q.front();
+                auto_q.pop();
+            }
+            if (item.cb) item.cb(item.ctx, false);
+        }
+    }
+};
+
+struct XAsyncBlockRaw {
+    void*  queue;
+    void*  context;
+    void   (CALLBACK* callback)(XAsyncBlockRaw* async);
+    uint8_t reserved[sizeof(void*) * 4];
+};
+
+struct AsyncRecord {
+    HRESULT                 status = E_PENDING;
+    size_t                  result_size = 0;
+    std::vector<uint8_t>    payload;
+    std::mutex              mu;
+    std::condition_variable cv;
+};
+
+std::mutex g_async_mu;
+std::unordered_map<XAsyncBlockRaw*, std::shared_ptr<AsyncRecord>> g_async_map;
+
+std::shared_ptr<AsyncRecord> TrackAsync(XAsyncBlockRaw* ab) {
+    auto rec = std::make_shared<AsyncRecord>();
+    std::lock_guard<std::mutex> lk(g_async_mu);
+    g_async_map[ab] = rec;
+    return rec;
+}
+
+void CompleteAsync(XAsyncBlockRaw* ab, const std::shared_ptr<AsyncRecord>& rec,
+                   HRESULT hr, std::vector<uint8_t> data = {}) {
+    {
+        std::lock_guard<std::mutex> lk(rec->mu);
+        rec->status = hr;
+        rec->result_size = data.size();
+        rec->payload = std::move(data);
+    }
+    rec->cv.notify_all();
+    if (ab && ab->callback) {
+        ab->callback(ab);
+    }
+}
+
+HRESULT WINAPI Hle_XTaskQueueCreate(uint32_t work_mode, uint32_t comp_mode, void** out_queue) {
+    if (!out_queue) return E_POINTER;
+    *out_queue = new XTaskQueueObj(work_mode, comp_mode);
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XTaskQueueDuplicateHandle(void* queue, void** out_queue) {
+    if (!queue || !out_queue) return E_INVALIDARG;
+    auto* q = static_cast<XTaskQueueObj*>(queue);
+    q->refs.fetch_add(1, std::memory_order_relaxed);
+    *out_queue = q;
+    return S_OK;
+}
+
+void WINAPI Hle_XTaskQueueCloseHandle(void* queue) {
+    if (!queue) return;
+    auto* q = static_cast<XTaskQueueObj*>(queue);
+    if (q->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete q;
+    }
+}
+
+HRESULT WINAPI Hle_XTaskQueueSubmitCallback(void* queue, uint32_t port, void* ctx,
+                                            void (CALLBACK* cb)(void*, bool)) {
+    if (!queue || !cb) return E_INVALIDARG;
+    auto* q = static_cast<XTaskQueueObj*>(queue);
+    std::lock_guard<std::mutex> lk(q->mu);
+    if (q->terminated) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    const uint32_t mode = (port == 0) ? q->work_mode : q->comp_mode;
+    if (mode == 2) {  // Manual dispatch
+        if (port == 0) q->manual_work_q.push({cb, ctx, port});
+        else           q->manual_comp_q.push({cb, ctx, port});
+    } else {
+        q->auto_q.push({cb, ctx, port});
+        q->cv.notify_one();
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XTaskQueueSubmitDelayedCallback(void* queue, uint32_t port,
+                                                   uint32_t delay_ms, void* ctx,
+                                                   void (CALLBACK* cb)(void*, bool)) {
+    if (!queue || !cb) return E_INVALIDARG;
+    if (delay_ms == 0) return Hle_XTaskQueueSubmitCallback(queue, port, ctx, cb);
+    std::thread([queue, port, delay_ms, ctx, cb]() {
+        ::Sleep(delay_ms);
+        Hle_XTaskQueueSubmitCallback(queue, port, ctx, cb);
+    }).detach();
+    return S_OK;
+}
+
+BOOL WINAPI Hle_XTaskQueueDispatch(void* queue, uint32_t port, uint32_t timeout_ms) {
+    (void)timeout_ms;
+    if (!queue) return FALSE;
+    auto* q = static_cast<XTaskQueueObj*>(queue);
+    bool ran_any = false;
+    for (;;) {
+        QueuedWorkItem item{};
+        {
+            std::lock_guard<std::mutex> lk(q->mu);
+            auto& mq = (port == 0) ? q->manual_work_q : q->manual_comp_q;
+            if (mq.empty()) break;
+            item = mq.front();
+            mq.pop();
+        }
+        if (item.cb) item.cb(item.ctx, false);
+        ran_any = true;
+    }
+    return ran_any ? TRUE : FALSE;
+}
+
+HRESULT WINAPI Hle_XAsyncGetStatus(XAsyncBlockRaw* async, BOOL wait) {
+    if (!async) return E_INVALIDARG;
+    std::shared_ptr<AsyncRecord> rec;
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);
+        auto it = g_async_map.find(async);
+        if (it == g_async_map.end()) return S_OK;
+        rec = it->second;
+    }
+    std::unique_lock<std::mutex> lk(rec->mu);
+    if (wait && rec->status == E_PENDING) {
+        rec->cv.wait(lk, [&]() { return rec->status != E_PENDING; });
+    }
+    return rec->status;
+}
+
+HRESULT WINAPI Hle_XAsyncGetResultSize(XAsyncBlockRaw* async, size_t* out_size) {
+    if (!async || !out_size) return E_INVALIDARG;
+    std::shared_ptr<AsyncRecord> rec;
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);
+        auto it = g_async_map.find(async);
+        if (it == g_async_map.end()) {
+            *out_size = 0;
+            return E_HANDLE;
+        }
+        rec = it->second;
+    }
+    std::lock_guard<std::mutex> lk(rec->mu);
+    *out_size = rec->result_size;
+    return S_OK;
+}
+
+void WINAPI Hle_XAsyncCancel(XAsyncBlockRaw* async) {
+    if (!async) return;
+    std::shared_ptr<AsyncRecord> rec;
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);
+        auto it = g_async_map.find(async);
+        if (it != g_async_map.end()) rec = it->second;
+    }
+    if (rec) CompleteAsync(async, rec, E_ABORT);
+}
+
+// ============================================================================
+// XUser & XSystem & XPackage (Offline clean-room title identity)
+// ============================================================================
+
+struct XUserHandleObj {
+    uint64_t    xuid = 0x0009000000000001ULL;
+    std::string gamertag = "Player1";
+};
+
+HRESULT WINAPI Hle_XUserAddAsync(uint32_t options, XAsyncBlockRaw* async) {
+    (void)options;
+    if (!async) return E_INVALIDARG;
+    auto rec = TrackAsync(async);
+    auto* user = new XUserHandleObj{};
+    std::vector<uint8_t> bytes(sizeof(void*));
+    std::memcpy(bytes.data(), &user, sizeof(void*));
+    CompleteAsync(async, rec, S_OK, std::move(bytes));
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XUserAddResult(XAsyncBlockRaw* async, void** out_user) {
+    if (!async || !out_user) return E_INVALIDARG;
+    std::shared_ptr<AsyncRecord> rec;
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);
+        auto it = g_async_map.find(async);
+        if (it == g_async_map.end()) return E_HANDLE;
+        rec = it->second;
+    }
+    std::lock_guard<std::mutex> lk(rec->mu);
+    if (FAILED(rec->status)) return rec->status;
+    if (rec->payload.size() < sizeof(void*)) return E_FAIL;
+    std::memcpy(out_user, rec->payload.data(), sizeof(void*));
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XUserGetId(void* user, uint64_t* out_id) {
+    if (!out_id) return E_POINTER;
+    auto* u = static_cast<XUserHandleObj*>(user);
+    *out_id = u ? u->xuid : 0x0009000000000001ULL;
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XUserGetGamertag(void* user, uint32_t component, size_t buf_sz,
+                                    char* buf, size_t* used_sz) {
+    (void)component;
+    auto* u = static_cast<XUserHandleObj*>(user);
+    const std::string tag = u ? u->gamertag : "Player1";
+    const size_t need = tag.size() + 1;
+    if (used_sz) *used_sz = need;
+    if (!buf || buf_sz < need) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(buf, tag.c_str(), need);
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XUserGetState(void* user, uint32_t* out_state) {
+    (void)user;
+    if (!out_state) return E_POINTER;
+    *out_state = 0;  // SignedIn
+    return S_OK;
+}
+
+void WINAPI Hle_XUserCloseHandle(void* user) {
+    delete static_cast<XUserHandleObj*>(user);
+}
+
+uint32_t WINAPI Hle_XSystemGetDeviceType() {
+    return 2u;  // XboxSeriesX clean-room device type
+}
+
+BOOL WINAPI Hle_XSystemIsHandleValid(void* handle) {
+    return (handle != nullptr && handle != INVALID_HANDLE_VALUE) ? TRUE : FALSE;
+}
+
+HRESULT WINAPI Hle_XPackageGetCurrentProcessPackageIdentifier(size_t buf_sz, char* buf) {
+    static constexpr const char kPkgId[] = "XBSX.CleanRoom.Title_1.0.0.0_x64__cleanroom";
+    if (!buf || buf_sz < sizeof(kPkgId)) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(buf, kPkgId, sizeof(kPkgId));
+    return S_OK;
+}
+
+// ============================================================================
+// XGameSave (VFS / host-folder save container & blob storage)
+// ============================================================================
+
+struct XGameSaveProviderObj {
+    std::string root_dir;
+};
+
+struct XGameSaveContainerObj {
+    std::string dir;
+};
+
+struct XGameSaveUpdateObj {
+    XGameSaveContainerObj* container = nullptr;
+    std::unordered_map<std::string, std::vector<uint8_t>> writes;
+};
+
+std::string ResolveSaveRoot() {
+    std::string host;
+    if (vfs::Resolve("S:\\saves", &host)) return host;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p = fs::current_path(ec) / "xbsx-saves";
+    fs::create_directories(p, ec);
+    return p.string();
+}
+
+HRESULT WINAPI Hle_XGameSaveInitializeProviderAsync(void* user, const char* scid,
+                                                     BOOL sync_on_demand, XAsyncBlockRaw* async) {
+    (void)user; (void)scid; (void)sync_on_demand;
+    if (!async) return E_INVALIDARG;
+    auto rec = TrackAsync(async);
+    auto* prov = new XGameSaveProviderObj{ResolveSaveRoot()};
+    std::vector<uint8_t> bytes(sizeof(void*));
+    std::memcpy(bytes.data(), &prov, sizeof(void*));
+    CompleteAsync(async, rec, S_OK, std::move(bytes));
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XGameSaveInitializeProviderResult(XAsyncBlockRaw* async, void** out_prov) {
+    return Hle_XUserAddResult(async, out_prov);
+}
+
+void WINAPI Hle_XGameSaveCloseProvider(void* prov) {
+    delete static_cast<XGameSaveProviderObj*>(prov);
+}
+
+HRESULT WINAPI Hle_XGameSaveCreateContainer(void* prov, const char* name, void** out_cont) {
+    auto* p = static_cast<XGameSaveProviderObj*>(prov);
+    if (!p || !name || !out_cont) return E_INVALIDARG;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::path(p->root_dir) / name;
+    fs::create_directories(dir, ec);
+    *out_cont = new XGameSaveContainerObj{dir.string()};
+    return S_OK;
+}
+
+void WINAPI Hle_XGameSaveCloseContainer(void* cont) {
+    delete static_cast<XGameSaveContainerObj*>(cont);
+}
+
+HRESULT WINAPI Hle_XGameSaveCreateUpdate(void* cont, const char* display_name, void** out_upd) {
+    (void)display_name;
+    auto* c = static_cast<XGameSaveContainerObj*>(cont);
+    if (!c || !out_upd) return E_INVALIDARG;
+    *out_upd = new XGameSaveUpdateObj{c, {}};
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XGameSaveSubmitBlobWrite(void* upd, const char* blob_name,
+                                            const uint8_t* data, size_t size) {
+    auto* u = static_cast<XGameSaveUpdateObj*>(upd);
+    if (!u || !blob_name) return E_INVALIDARG;
+    std::vector<uint8_t> copy;
+    if (data && size > 0) copy.assign(data, data + size);
+    u->writes[blob_name] = std::move(copy);
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_XGameSaveSubmitUpdate(void* upd) {
+    auto* u = static_cast<XGameSaveUpdateObj*>(upd);
+    if (!u || !u->container) return E_INVALIDARG;
+    namespace fs = std::filesystem;
+    for (const auto& kv : u->writes) {
+        const fs::path p = fs::path(u->container->dir) / (kv.first + ".bin");
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (!f) return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        if (!kv.second.empty()) {
+            f.write(reinterpret_cast<const char*>(kv.second.data()),
+                    static_cast<std::streamsize>(kv.second.size()));
+        }
+    }
+    return S_OK;
+}
+
+void WINAPI Hle_XGameSaveCloseUpdate(void* upd) {
+    delete static_cast<XGameSaveUpdateObj*>(upd);
+}
+
+HRESULT WINAPI Hle_XGameSaveReadBlobDataSync(void* cont, const char* blob_name,
+                                              size_t buf_size, uint8_t* out_buf,
+                                              size_t* out_read) {
+    auto* c = static_cast<XGameSaveContainerObj*>(cont);
+    if (!c || !blob_name || !out_buf) return E_INVALIDARG;
+    namespace fs = std::filesystem;
+    const fs::path p = fs::path(c->dir) / (std::string(blob_name) + ".bin");
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
+    if (!f) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    const size_t sz = static_cast<size_t>(f.tellg());
+    if (out_read) *out_read = sz;
+    if (sz > buf_size) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(out_buf), static_cast<std::streamsize>(sz));
+    return S_OK;
+}
+
+// ============================================================================
+// Audio (xaudio2_9) & Video (bink2w64) & DirectStorage (xcrdapi) & KernelX CPU
+// ============================================================================
+
+using PfnXAudio2Create = HRESULT (WINAPI*)(void**, UINT32, UINT32);
+HMODULE g_host_xa2 = nullptr;
+
+HRESULT WINAPI Hle_XAudio2Create(void** ppXAudio2, UINT32 flags, UINT32 proc) {
+    if (!g_host_xa2) g_host_xa2 = ::LoadLibraryW(L"XAudio2_9.dll");
+    if (g_host_xa2) {
+        auto fn = reinterpret_cast<PfnXAudio2Create>(::GetProcAddress(g_host_xa2, "XAudio2Create"));
+        if (fn) {
+            const HRESULT hr = fn(ppXAudio2, flags, proc);
+            OBS_INFO("audio", "XAudio2Create forwarded to host XAudio2_9.dll -> hr=0x%08lx",
+                     static_cast<unsigned long>(hr));
+            return hr;
+        }
+    }
+    if (ppXAudio2) *ppXAudio2 = nullptr;
+    return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+}
+
+struct BinkDummy { uint32_t magic = 0x42494E4Bu; };
+void* WINAPI Hle_BinkOpen(const char* name, uint32_t flags) {
+    (void)flags;
+    OBS_INFO("bink", "BinkOpen(%s) -> skipped cleanly", name ? name : "<null>");
+    return new BinkDummy{};
+}
+void WINAPI Hle_BinkClose(void* b) { delete static_cast<BinkDummy*>(b); }
+int32_t WINAPI Hle_BinkWait(void*) { return 0; }
+int32_t WINAPI Hle_BinkDoFrame(void*) { return 0; }
+void WINAPI Hle_BinkNextFrame(void*) {}
+int32_t WINAPI Hle_BinkCopyToBuffer(void*, void*, int32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
+void* WINAPI Hle_BinkSetSoundSystem(void*, void*) { return nullptr; }
+
+// Virtualize 7-core Xbox Series CPU masks onto host 16C/32T topology cleanly.
+DWORD_PTR WINAPI Hle_SetThreadAffinityMask(HANDLE hThread, DWORD_PTR dwThreadAffinityMask) {
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    if (!::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) || proc_mask == 0) {
+        return ::SetThreadAffinityMask(hThread, dwThreadAffinityMask);
+    }
+    DWORD_PTR clipped = dwThreadAffinityMask & proc_mask;
+    if (clipped == 0) clipped = proc_mask;
+    return ::SetThreadAffinityMask(hThread, clipped);
+}
+
+DWORD WINAPI Hle_SetThreadIdealProcessor(HANDLE hThread, DWORD dwIdealProcessor) {
+    SYSTEM_INFO si{};
+    ::GetNativeSystemInfo(&si);
+    const DWORD cpus = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1u;
+    return ::SetThreadIdealProcessor(hThread, dwIdealProcessor % cpus);
+}
+
+BOOL WINAPI Hle_XMemPrecommitTitleMemory(const void*, size_t) { return TRUE; }
+void WINAPI Hle_XMemSetAllocationHooks(void*, void*) {}
+
+// Minimal clean-room IDStorageFactoryX COM shim on xcrdapi.dll
+struct XbsxDsFile : public IUnknown {
+    std::atomic<ULONG> refs{1};
+    vfs::Handle        h = vfs::kInvalid;
+    uint64_t           size = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) { *ppv = this; AddRef(); return S_OK; }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = --refs;
+        if (r == 0) { if (h != vfs::kInvalid) vfs::Close(h); delete this; }
+        return r;
+    }
+};
+
+struct XbsxDsFactory : public IUnknown {
+    std::atomic<ULONG> refs{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) { *ppv = this; AddRef(); return S_OK; }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = --refs;
+        if (r == 0) delete this;
+        return r;
+    }
+    virtual HRESULT STDMETHODCALLTYPE OpenFile(const wchar_t* path, REFIID, void** ppv) {
+        if (!path || !ppv) return E_INVALIDARG;
+        const int n = ::WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
+        std::string u8(static_cast<size_t>(n > 1 ? n - 1 : 0), '\0');
+        if (n > 1) ::WideCharToMultiByte(CP_UTF8, 0, path, -1, u8.data(), n, nullptr, nullptr);
+        const vfs::Handle h = vfs::Open(u8, vfs::OpenMode::Read);
+        if (h == vfs::kInvalid) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        auto* f = new XbsxDsFile{};
+        f->h = h;
+        f->size = vfs::Size(h);
+        *ppv = f;
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI Hle_DStorageGetFactory(REFIID riid, void** ppv) {
+    (void)riid;
+    if (!ppv) return E_POINTER;
+    *ppv = new XbsxDsFactory{};
+    return S_OK;
+}
+
+} // namespace
+
+void RegisterGdkAndAudioShims() {
+    // xgameruntime
+    RegisterHleExport("xgameruntime.dll", "XTaskQueueCreate", reinterpret_cast<void*>(&Hle_XTaskQueueCreate));
+    RegisterHleExport("xgameruntime.dll", "XTaskQueueDuplicateHandle", reinterpret_cast<void*>(&Hle_XTaskQueueDuplicateHandle));
+    RegisterHleExport("xgameruntime.dll", "XTaskQueueCloseHandle", reinterpret_cast<void*>(&Hle_XTaskQueueCloseHandle));
+    RegisterHleExport("xgameruntime.dll", "XTaskQueueSubmitCallback", reinterpret_cast<void*>(&Hle_XTaskQueueSubmitCallback));
+    RegisterHleExport("xgameruntime.dll", "XTaskQueueSubmitDelayedCallback", reinterpret_cast<void*>(&Hle_XTaskQueueSubmitDelayedCallback));
+    RegisterHleExport("xgameruntime.dll", "XTaskQueueDispatch", reinterpret_cast<void*>(&Hle_XTaskQueueDispatch));
+
+    RegisterHleExport("xgameruntime.dll", "XAsyncGetStatus", reinterpret_cast<void*>(&Hle_XAsyncGetStatus));
+    RegisterHleExport("xgameruntime.dll", "XAsyncGetResultSize", reinterpret_cast<void*>(&Hle_XAsyncGetResultSize));
+    RegisterHleExport("xgameruntime.dll", "XAsyncCancel", reinterpret_cast<void*>(&Hle_XAsyncCancel));
+
+    RegisterHleExport("xgameruntime.dll", "XUserAddAsync", reinterpret_cast<void*>(&Hle_XUserAddAsync));
+    RegisterHleExport("xgameruntime.dll", "XUserAddResult", reinterpret_cast<void*>(&Hle_XUserAddResult));
+    RegisterHleExport("xgameruntime.dll", "XUserGetId", reinterpret_cast<void*>(&Hle_XUserGetId));
+    RegisterHleExport("xgameruntime.dll", "XUserGetGamertag", reinterpret_cast<void*>(&Hle_XUserGetGamertag));
+    RegisterHleExport("xgameruntime.dll", "XUserGetState", reinterpret_cast<void*>(&Hle_XUserGetState));
+    RegisterHleExport("xgameruntime.dll", "XUserCloseHandle", reinterpret_cast<void*>(&Hle_XUserCloseHandle));
+
+    RegisterHleExport("xgameruntime.dll", "XSystemGetDeviceType", reinterpret_cast<void*>(&Hle_XSystemGetDeviceType));
+    RegisterHleExport("xgameruntime.dll", "XSystemIsHandleValid", reinterpret_cast<void*>(&Hle_XSystemIsHandleValid));
+    RegisterHleExport("xgameruntime.dll", "XPackageGetCurrentProcessPackageIdentifier",
+                      reinterpret_cast<void*>(&Hle_XPackageGetCurrentProcessPackageIdentifier));
+
+    RegisterHleExport("xgameruntime.dll", "XGameSaveInitializeProviderAsync",
+                      reinterpret_cast<void*>(&Hle_XGameSaveInitializeProviderAsync));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveInitializeProviderResult",
+                      reinterpret_cast<void*>(&Hle_XGameSaveInitializeProviderResult));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveCloseProvider",
+                      reinterpret_cast<void*>(&Hle_XGameSaveCloseProvider));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveCreateContainer",
+                      reinterpret_cast<void*>(&Hle_XGameSaveCreateContainer));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveCloseContainer",
+                      reinterpret_cast<void*>(&Hle_XGameSaveCloseContainer));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveCreateUpdate",
+                      reinterpret_cast<void*>(&Hle_XGameSaveCreateUpdate));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveSubmitBlobWrite",
+                      reinterpret_cast<void*>(&Hle_XGameSaveSubmitBlobWrite));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveSubmitUpdate",
+                      reinterpret_cast<void*>(&Hle_XGameSaveSubmitUpdate));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveCloseUpdate",
+                      reinterpret_cast<void*>(&Hle_XGameSaveCloseUpdate));
+    RegisterHleExport("xgameruntime.dll", "XGameSaveReadBlobDataSync",
+                      reinterpret_cast<void*>(&Hle_XGameSaveReadBlobDataSync));
+
+    // xcrdapi
+    RegisterHleExport("xcrdapi.dll", "DStorageGetFactory", reinterpret_cast<void*>(&Hle_DStorageGetFactory));
+
+    // xaudio2_9 / redist
+    RegisterHleExport("xaudio2_9.dll", "XAudio2Create", reinterpret_cast<void*>(&Hle_XAudio2Create));
+    RegisterHleExport("xaudio2_9.dll", "XAudio2CreateWithVersionInfo", reinterpret_cast<void*>(&Hle_XAudio2Create));
+    RegisterHleExport("xaudio2_9redist.dll", "XAudio2Create", reinterpret_cast<void*>(&Hle_XAudio2Create));
+
+    // bink2w64
+    RegisterHleExport("bink2w64.dll", "BinkOpen", reinterpret_cast<void*>(&Hle_BinkOpen));
+    RegisterHleExport("bink2w64.dll", "BinkClose", reinterpret_cast<void*>(&Hle_BinkClose));
+    RegisterHleExport("bink2w64.dll", "BinkWait", reinterpret_cast<void*>(&Hle_BinkWait));
+    RegisterHleExport("bink2w64.dll", "BinkDoFrame", reinterpret_cast<void*>(&Hle_BinkDoFrame));
+    RegisterHleExport("bink2w64.dll", "BinkNextFrame", reinterpret_cast<void*>(&Hle_BinkNextFrame));
+    RegisterHleExport("bink2w64.dll", "BinkCopyToBuffer", reinterpret_cast<void*>(&Hle_BinkCopyToBuffer));
+    RegisterHleExport("bink2w64.dll", "BinkSetSoundSystem", reinterpret_cast<void*>(&Hle_BinkSetSoundSystem));
+
+    // kernelx + kernel32 topology virtualization + auxiliary XMem hooks
+    for (const char* mod : {"kernelx.dll", "kernel32.dll", "kernelbase.dll"}) {
+        RegisterHleExport(mod, "SetThreadAffinityMask", reinterpret_cast<void*>(&Hle_SetThreadAffinityMask));
+        RegisterHleExport(mod, "SetThreadIdealProcessor", reinterpret_cast<void*>(&Hle_SetThreadIdealProcessor));
+    }
+    RegisterHleExport("kernelx.dll", "XMemPrecommitTitleMemory",
+                      reinterpret_cast<void*>(&Hle_XMemPrecommitTitleMemory));
+    RegisterHleExport("kernelx.dll", "XMemSetAllocationHooks",
+                      reinterpret_cast<void*>(&Hle_XMemSetAllocationHooks));
+}
+
+void ShutdownGdkAndAudioShims() {
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);
+        g_async_map.clear();
+    }
+    if (g_host_xa2) {
+        ::FreeLibrary(g_host_xa2);
+        g_host_xa2 = nullptr;
+    }
+}
+
+} // namespace platform

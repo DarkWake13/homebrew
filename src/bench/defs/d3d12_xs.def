@@ -1,0 +1,18 @@
+LIBRARY d3d12_xs.dll
+EXPORTS
+    D3D12XsCreateDevice
+    D3D12CreateDeviceX
+    D3D12XsDestroyDevice
+    D3D12XsBeginFrame
+    D3D12XsCompileRdna2Shader
+    D3D12XsSyncBuffer
+    D3D12XsDispatchCompute
+    D3D12XsDrawTriangle
+    D3D12XsQueryStats
+    D3D12XsCreateSwapChainWindow
+    D3D12XsPumpWindowEvents
+    D3D12XsDispatchComputeRange
+    D3D12XsRenderSceneAndPresent
+    D3D12XsQueryMonitorStats
+    D3D12XsQuerySettings
+    D3D12XsCheckRayTracingSupport
