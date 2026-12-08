@@ -258,6 +258,16 @@ int main() {
             void* arena = xva ? xva(nullptr, 0x600000000ULL, 0x20402000u, 0x21u, 0) : nullptr;
             check(arena != nullptr, "xmem!XMemVirtualAlloc handles Xbox MEM_LARGE_PAGES|MEM_PHYSICAL|prot 0x21");
             if (arena && xvf) xvf(arena, 0, MEM_RELEASE, 0);
+
+            void* rw_blk = xva ? xva(nullptr, 4096u, 0x20003000u, 0x183u, 0) : nullptr;
+            bool write_ok = false;
+            if (rw_blk) {
+                volatile uint64_t* p64 = static_cast<volatile uint64_t*>(rw_blk);
+                *p64 = 0xCAFEBABE12345678ULL;
+                write_ok = (*p64 == 0xCAFEBABE12345678ULL);
+                if (xvf) xvf(rw_blk, 0, MEM_RELEASE, 0);
+            }
+            check(write_ok, "xmem!XMemVirtualAlloc prot 0x183 commits writable RAM without PAGE_GUARD");
         }
         check(platform::LookupHle("xmem.dll", "XMemVirtualAlloc", 0) != nullptr,
               "xmem!XMemVirtualAlloc exported");

@@ -190,7 +190,17 @@ BOOL WINAPI Hle_VirtualProtect(void* addr, SIZE_T size, DWORD new_prot, DWORD* o
 
 void* WINAPI Hle_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect, uint64_t xmem_flags) {
     (void)xmem_flags;
-    return SanitizeAndVirtualAlloc(addr, size, alloc_type, protect, "XMemVirtualAlloc");
+    // XMemVirtualAlloc takes Xbox protection flags (e.g., 0x21, 0x03, 0x183) where
+    // bits like 0x100 / 0x80 / 0x03 denote CPU/GPU RW & cacheability, NOT Win32
+    // PAGE_GUARD (0x100) or PAGE_READONLY. Commit memory as PAGE_READWRITE cleanly
+    // (preserving execute or explicit PAGE_NOACCESS reservations).
+    DWORD mapped_prot = PAGE_READWRITE;
+    if (protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_READ || protect == PAGE_EXECUTE) {
+        mapped_prot = protect;
+    } else if (protect == PAGE_NOACCESS && (alloc_type & MEM_RESERVE) && !(alloc_type & MEM_COMMIT)) {
+        mapped_prot = PAGE_NOACCESS;
+    }
+    return SanitizeAndVirtualAlloc(addr, size, alloc_type, mapped_prot, "XMemVirtualAlloc");
 }
 
 void* WINAPI Hle_VirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect) {
