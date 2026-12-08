@@ -111,12 +111,49 @@ void WINAPI Hle_XMemQueryStats(XbsxMemoryStats* out) {
     out->gpu_va_next = 0;
 }
 
+void* SanitizeAndVirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect, const char* tag) {
+    constexpr DWORD kAllowedAlloc =
+        MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO | MEM_TOP_DOWN | MEM_WRITE_WATCH;
+    DWORD win_alloc = alloc_type & kAllowedAlloc;
+    if (win_alloc == 0) win_alloc = MEM_RESERVE | MEM_COMMIT;
+    if (!addr && (win_alloc & MEM_COMMIT) && !(win_alloc & MEM_RESERVE)) {
+        win_alloc |= MEM_RESERVE;
+    }
+
+    DWORD base_prot = protect & 0xFFu;
+    if (base_prot == 0) base_prot = PAGE_READWRITE;
+    DWORD win_prot = base_prot;
+    if (win_alloc & MEM_COMMIT) {
+        win_prot |= (protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE));
+    }
+
+    void* p = ::VirtualAlloc(addr, size, win_alloc, win_prot);
+    if (!p && addr && (win_alloc == MEM_COMMIT)) {
+        p = ::VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, win_prot);
+    }
+    const DWORD err = p ? 0u : ::GetLastError();
+    if (!p || size >= (64ull * 1024ull * 1024ull)) {
+        OBS_INFO("xmem", "%s(addr=%p size=0x%llx rawType=0x%lx->0x%lx rawProt=0x%lx->0x%lx) -> %p (err=%lu)",
+                 tag, addr, static_cast<unsigned long long>(size),
+                 static_cast<unsigned long>(alloc_type), static_cast<unsigned long>(win_alloc),
+                 static_cast<unsigned long>(protect), static_cast<unsigned long>(win_prot),
+                 p, static_cast<unsigned long>(err));
+    }
+    return p;
+}
+
 void* WINAPI Hle_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect, uint64_t xmem_flags) {
     (void)xmem_flags;
-    if (!addr && (alloc_type & MEM_COMMIT) && !(alloc_type & MEM_RESERVE)) {
-        alloc_type |= MEM_RESERVE;
+    return SanitizeAndVirtualAlloc(addr, size, alloc_type, protect, "XMemVirtualAlloc");
+}
+
+void* WINAPI Hle_VirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect) {
+    void* p = ::VirtualAlloc(addr, size, alloc_type, protect);
+    if (p) return p;
+    if (::GetLastError() == ERROR_INVALID_PARAMETER) {
+        return SanitizeAndVirtualAlloc(addr, size, alloc_type, protect, "VirtualAllocFallback");
     }
-    return ::VirtualAlloc(addr, size, alloc_type, protect);
+    return nullptr;
 }
 
 BOOL WINAPI Hle_XMemVirtualFree(void* addr, SIZE_T size, DWORD free_type, uint64_t xmem_flags) {
@@ -661,6 +698,11 @@ void QueryHostCpuAndRam(double* out_cpu_pct, uint64_t* out_rss_bytes) {
 
 void RegisterKernelxAndWin32Shims() {
     RegisterHostKernelForwards();
+
+    // Wrap VirtualAlloc to sanitize Xbox-specific MEM_*/PAGE_* flags on fallback
+    RegisterHleExport("kernel32.dll", "VirtualAlloc", reinterpret_cast<void*>(&Hle_VirtualAlloc));
+    RegisterHleExport("kernelbase.dll", "VirtualAlloc", reinterpret_cast<void*>(&Hle_VirtualAlloc));
+    RegisterHleExport("kernelx.dll", "VirtualAlloc", reinterpret_cast<void*>(&Hle_VirtualAlloc));
 
     // Console kernelx & xmem.dll memory + telemetry APIs
     for (const char* mmod : {"kernelx.dll", "xmem.dll"}) {

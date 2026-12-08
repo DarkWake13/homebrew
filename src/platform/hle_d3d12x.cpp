@@ -1887,8 +1887,20 @@ HRESULT WINAPI Hle_D3D12XboxCreateDevice(IUnknown* adapter, const void* params,
 }
 
 HRESULT WINAPI Hle_D3D12ConfigureVirtualMemoryX(const void* desc) {
-    (void)desc;
-    OBS_INFO("d3d12_xs", "D3D12ConfigureVirtualMemoryX -> S_OK");
+    uint64_t d0 = 0, d1 = 0;
+    if (desc && reinterpret_cast<uintptr_t>(desc) > 0x10000ull) {
+        __try {
+            const auto* q = static_cast<const uint64_t*>(desc);
+            d0 = q[0];
+            d1 = q[1];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            d0 = reinterpret_cast<uintptr_t>(desc);
+        }
+    } else {
+        d0 = reinterpret_cast<uintptr_t>(desc);
+    }
+    OBS_INFO("d3d12_xs", "D3D12ConfigureVirtualMemoryX(desc=%p d0=0x%llx d1=0x%llx) -> S_OK",
+             desc, static_cast<unsigned long long>(d0), static_cast<unsigned long long>(d1));
     return S_OK;
 }
 

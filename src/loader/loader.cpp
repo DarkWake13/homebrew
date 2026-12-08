@@ -136,11 +136,43 @@ struct GuestRunContext {
     uint64_t      exception_addr = 0;
 };
 
+static bool SafeReadU64(const uint64_t* p, uint64_t* out) {
+    __try {
+        *out = *p;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static LONG FilterSeh(EXCEPTION_POINTERS* ep, GuestRunContext* ctx) {
     if (ep && ep->ExceptionRecord) {
         ctx->crashed = true;
         ctx->exception_code = ep->ExceptionRecord->ExceptionCode;
         ctx->exception_addr = reinterpret_cast<uint64_t>(ep->ExceptionRecord->ExceptionAddress);
+
+        auto format_sym = [&](uint64_t addr) -> std::string {
+            const uint64_t eb = reinterpret_cast<uint64_t>(ctx->exe->img.base);
+            if (addr >= eb && addr < eb + ctx->exe->img.size) {
+                char b[96]{};
+                std::snprintf(b, sizeof(b), "%s+0x%llx", ctx->exe->name_lower.c_str(),
+                              static_cast<unsigned long long>(addr - eb));
+                return b;
+            }
+            if (ctx->mods) {
+                for (const auto& m : ctx->mods->ordered) {
+                    const uint64_t mb = reinterpret_cast<uint64_t>(m->img.base);
+                    if (addr >= mb && addr < mb + m->img.size) {
+                        char b[96]{};
+                        std::snprintf(b, sizeof(b), "%s+0x%llx", m->name_lower.c_str(),
+                                      static_cast<unsigned long long>(addr - mb));
+                        return b;
+                    }
+                }
+            }
+            return {};
+        };
+
         const uint64_t base = reinterpret_cast<uint64_t>(ctx->exe->img.base);
         const uint64_t rva = (ctx->exception_addr >= base &&
                               ctx->exception_addr < base + ctx->exe->img.size)
@@ -152,6 +184,35 @@ static LONG FilterSeh(EXCEPTION_POINTERS* ep, GuestRunContext* ctx) {
                   static_cast<unsigned long long>(rva),
                   static_cast<unsigned long long>(ep->ExceptionRecord->NumberParameters > 0 ? ep->ExceptionRecord->ExceptionInformation[0] : 0),
                   static_cast<unsigned long long>(ep->ExceptionRecord->NumberParameters > 1 ? ep->ExceptionRecord->ExceptionInformation[1] : 0));
+
+        if (ep->ContextRecord) {
+            const CONTEXT* c = ep->ContextRecord;
+            OBS_ERROR("loader", "SEH regs: rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx rsp=0x%llx rbp=0x%llx",
+                      static_cast<unsigned long long>(c->Rax),
+                      static_cast<unsigned long long>(c->Rcx),
+                      static_cast<unsigned long long>(c->Rdx),
+                      static_cast<unsigned long long>(c->Rbx),
+                      static_cast<unsigned long long>(c->Rsp),
+                      static_cast<unsigned long long>(c->Rbp));
+
+            // Walk raw stack slots matching mapped guest modules to capture caller chain.
+            std::string chain;
+            const uint64_t* sp = reinterpret_cast<const uint64_t*>(c->Rsp);
+            int hits = 0;
+            for (int i = 0; i < 256 && hits < 10; ++i) {
+                uint64_t val = 0;
+                if (!SafeReadU64(&sp[i], &val)) break;
+                const std::string sym = format_sym(val);
+                if (!sym.empty()) {
+                    if (!chain.empty()) chain += " <- ";
+                    chain += sym;
+                    ++hits;
+                }
+            }
+            if (!chain.empty()) {
+                OBS_ERROR("loader", "SEH stack: %s", chain.c_str());
+            }
+        }
     }
     return EXCEPTION_EXECUTE_HANDLER;
 }
