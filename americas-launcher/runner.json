@@ -1,12 +1,19 @@
 {
   "id": "homebrew",
-  "name": "Homebrew (XBSX Clean-Room)",
+  "name": "Homebrew",
   "gitUrl": "https://github.com/DarkWake13/homebrew.git",
+  "branch": "main",
   "dependencies": [
     {
       "name": "Git",
       "wingetId": "Git.Git",
       "check": "command:git"
+    },
+    {
+      "name": "Visual Studio Build Tools (C++)",
+      "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+      "check": "vsbuildtools",
+      "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
     },
     {
       "name": "CMake",
@@ -20,5 +27,5 @@
   ],
   "exe": "build\\Release\\xbsx_run.exe",
   "launchArgs": "run \"{gameExe}\" --execute --pso-cache=pso-cache --controls=controls.ini --config=xbsx_config.ini",
-  "notes": "Clean-room Series X|S userspace runner. Supports Americas Launcher Custom Runners URL (`cargo build --release` -> `target\\release\\victory.exe`) or direct CMake (`build\\Release\\xbsx_run.exe`)."
+  "notes": "Clean-room XBSX compatibility runner. Configure quality, resolution, memory budgets, FPS cap, ray tracing, and controls via xbsx_config.ini, controls.ini, XBSX_* env vars, or CLI flags."
 }
