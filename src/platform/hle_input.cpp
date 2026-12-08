@@ -97,8 +97,10 @@ constexpr VkEntry kVkTable[] = {
     {"G", 'G'}, {"H", 'H'}, {"I", 'I'}, {"J", 'J'}, {"K", 'K'}, {"L", 'L'},
     {"M", 'M'}, {"N", 'N'}, {"O", 'O'}, {"P", 'P'}, {"Q", 'Q'}, {"R", 'R'},
     {"S", 'S'}, {"T", 'T'}, {"U", 'U'}, {"V", 'V'}, {"W", 'W'}, {"X", 'X'},
-    {"Y", 'Y'}, {"Z", 'Z'},
+    {"Y", 'Y'}, {"Z", 'Z'}, {"CAPS", VK_CAPITAL},
     {"F1", VK_F1}, {"F2", VK_F2}, {"F3", VK_F3}, {"F4", VK_F4},
+    {"F5", VK_F5}, {"F6", VK_F6}, {"F7", VK_F7}, {"F8", VK_F8},
+    {"F9", VK_F9}, {"F10", VK_F10}, {"F11", VK_F11}, {"F12", VK_F12},
 };
 
 uint32_t ParseVkName(const std::string& tok) {
@@ -432,14 +434,26 @@ BOOL WINAPI Hle_XbsxGetGamepadState(uint32_t port, XbsxGamepadState* out) {
 
 ControlProfile DefaultControlProfile() {
     ControlProfile p;
+    // Public GTA VI Default Xbox Series X|S <-> GTA V Default PC KB+M layout
     p.bindings = {
-        {"MOVE_UP", 'W'}, {"MOVE_DOWN", 'S'}, {"MOVE_LEFT", 'A'}, {"MOVE_RIGHT", 'D'},
-        {"LOOK_UP", VK_UP}, {"LOOK_DOWN", VK_DOWN}, {"LOOK_LEFT", VK_LEFT}, {"LOOK_RIGHT", VK_RIGHT},
-        {"BTN_A", VK_SPACE}, {"BTN_B", VK_LCONTROL}, {"BTN_X", 'R'}, {"BTN_Y", 'F'},
-        {"BTN_LB", 'Q'}, {"BTN_RB", 'E'}, {"BTN_LT", VK_RBUTTON}, {"BTN_RT", VK_LBUTTON},
-        {"BTN_LS", VK_LSHIFT}, {"BTN_RS", 'C'},
-        {"BTN_MENU", VK_RETURN}, {"BTN_VIEW", VK_TAB},
-        {"DPAD_UP", '1'}, {"DPAD_DOWN", '2'}, {"DPAD_LEFT", '3'}, {"DPAD_RIGHT", '4'},
+        {"MOVE_UP", 'W'},      {"MOVE_DOWN", 'S'},   {"MOVE_LEFT", 'A'},  {"MOVE_RIGHT", 'D'},
+        {"LOOK_UP", VK_UP},    {"LOOK_DOWN", VK_DOWN}, {"LOOK_LEFT", VK_LEFT}, {"LOOK_RIGHT", VK_RIGHT},
+        {"BTN_A", VK_SPACE},     // Jump / Handbrake
+        {"BTN_B", VK_LCONTROL},  // Crouch / Stealth (GTA VI Default B)
+        {"BTN_X", 'R'},          // Reload / Melee
+        {"BTN_Y", 'F'},          // Enter / Exit Vehicle
+        {"BTN_LB", VK_TAB},      // Weapon Wheel
+        {"BTN_RB", 'Q'},         // Take Cover
+        {"BTN_LT", VK_RBUTTON},  // Aim / Brake-Reverse
+        {"BTN_RT", VK_LBUTTON},  // Fire / Accelerate
+        {"BTN_LS", VK_LSHIFT},   // Sprint (GTA VI Default LS) / Horn
+        {"BTN_RS", 'C'},         // Look Behind
+        {"BTN_MENU", 'P'},       // Pause / Map
+        {"BTN_VIEW", 'V'},       // Cycle Camera View
+        {"DPAD_UP", 'T'},        // Phone / Up
+        {"DPAD_DOWN", 'Z'},      // Expand Radar / Down
+        {"DPAD_LEFT", 'G'},      // Radio / Grenade / Left
+        {"DPAD_RIGHT", 'E'},     // Context Interact / Right
     };
     return p;
 }
@@ -470,7 +484,7 @@ bool LoadControlsIni(const std::string& path, ControlProfile* out) {
 bool SaveControlsIni(const std::string& path, const ControlProfile& prof) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return false;
-    f << "# Clean-room Xbox Controller / KB+M Mapping (Americas Launcher controls.ini compatible)\n\n"
+    f << "# Clean-room GTA VI Xbox Default <-> GTA V PC KB+M Mapping (Americas Launcher controls.ini compatible)\n\n"
       << "[Profile]\n"
       << "scheme=" << prof.scheme << "\n"
       << "mouse_sensitivity=" << prof.mouse_sensitivity << "\n"

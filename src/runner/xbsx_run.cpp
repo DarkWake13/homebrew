@@ -148,7 +148,9 @@ int main(int argc, char** argv) {
     }
 
     platform::SetActiveConfig(cfg);
+    platform::SetActiveConfigIniPath(!explicit_config_path.empty() ? explicit_config_path : "xbsx_config.ini");
     if (!save_config_path.empty()) {
+        platform::SetActiveConfigIniPath(save_config_path);
         platform::SaveConfigIni(save_config_path, cfg);
     }
 

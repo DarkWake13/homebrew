@@ -52,6 +52,11 @@ struct ProfilerState {
     uint64_t tot_stubs = 0;
     uint64_t tot_vfs_b = 0;
 
+    // Live UI snapshot state
+    LivePerfSnapshot live{};
+    uint32_t hist_cursor = 0;
+    double   last_p99_ms = 0.0;
+
     // Atomic per-frame increments from any thread
     std::atomic<uint64_t> cur_vfs_b{0};
     std::atomic<uint64_t> cur_stubs{0};
@@ -108,6 +113,10 @@ void Init(const std::string& log_dir) {
     st.cur_vfs_b.store(0); st.cur_stubs.store(0);
     st.cur_dirty_b.store(0); st.cur_skip_b.store(0);
     st.cur_pcie_us.store(0); st.cur_wait_us.store(0); st.cur_pso_us.store(0);
+    st.live = LivePerfSnapshot{};
+    st.live.active = true;
+    st.hist_cursor = 0;
+    st.last_p99_ms = 0.0;
     st.active = true;
 }
 
@@ -244,6 +253,40 @@ void EndFrame(const FramePerfSample& sample) {
                  static_cast<unsigned long long>(stubs), cause);
     }
 
+    // Update live ring buffer & smoothed HUD snapshot
+    st.live.active = true;
+    st.live.total_frames = st.all_frame_ms.size();
+    st.live.hist_ms[st.hist_cursor % 60u] = static_cast<float>(wall);
+    st.hist_cursor++;
+    if (st.live.hist_count < 60u) st.live.hist_count++;
+    const double alpha = 0.15;
+    st.live.frame_ms = (st.live.total_frames <= 1) ? wall : (st.live.frame_ms * (1.0 - alpha) + wall * alpha);
+    st.live.fps = st.live.frame_ms > 0.001 ? 1000.0 / st.live.frame_ms : 0.0;
+    st.live.cpu_ms = cpu_ms;
+    st.live.gpu_ms = sample.gpu_exec_ms;
+    st.live.wait_ms = wait_ms;
+    st.live.pcie_ms = pcie_ms;
+    st.live.pso_ms = pso_ms;
+    st.live.present_ms = sample.present_ms;
+    st.live.vram_used_gb = sample.vram_used_gb;
+    st.live.cpu_pct = sample.cpu_pct;
+    st.live.rss_mb = sample.rss_mb;
+    st.live.hitches = st.tot_hitches;
+    st.live.stub_hits = st.tot_stubs;
+    const char* live_cause = ClassifyBottleneck(wall, cpu_ms, sample.gpu_exec_ms,
+                                                wait_ms, pcie_ms, pso_ms, sample.present_ms, stubs);
+    std::snprintf(st.live.bottleneck, sizeof(st.live.bottleneck), "%s", live_cause);
+    if ((st.live.total_frames % 30u) == 0u || st.live.low_1pct_fps <= 0.01) {
+        const size_t tail = std::min<size_t>(st.all_frame_ms.size(), 180u);
+        if (tail > 0) {
+            std::vector<double> sub(st.all_frame_ms.end() - static_cast<ptrdiff_t>(tail),
+                                    st.all_frame_ms.end());
+            std::sort(sub.begin(), sub.end());
+            const double p99w = sub[std::min(tail - 1, static_cast<size_t>(0.99 * static_cast<double>(tail - 1)))];
+            st.live.low_1pct_fps = (p99w > 0.001) ? (1000.0 / p99w) : 0.0;
+        }
+    }
+
     const auto now = std::chrono::steady_clock::now();
     const double win_dt_s = std::chrono::duration<double>(now - st.window_tp).count();
     if (win_dt_s >= 1.0 && st.win_frames > 0) {
@@ -291,6 +334,19 @@ void EndFrame(const FramePerfSample& sample) {
         st.win_dirty_b = st.win_skip_b = st.win_vfs_b = st.win_stubs = 0;
         st.win_tris = st.win_comp_thr = 0;
     }
+}
+
+LivePerfSnapshot GetLiveSnapshot() {
+    auto& st = S();
+    std::lock_guard<std::mutex> lk(st.mu);
+    LivePerfSnapshot out = st.live;
+    if (st.live.hist_count == 60u) {
+        const uint32_t start = st.hist_cursor % 60u;
+        for (uint32_t i = 0; i < 60u; ++i) {
+            out.hist_ms[i] = st.live.hist_ms[(start + i) % 60u];
+        }
+    }
+    return out;
 }
 
 } // namespace perf

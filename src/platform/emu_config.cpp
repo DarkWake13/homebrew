@@ -24,8 +24,9 @@
 namespace platform {
 namespace {
 
-std::mutex g_cfg_mu;
-EmuConfig  g_active_cfg;
+std::mutex  g_cfg_mu;
+EmuConfig   g_active_cfg;
+std::string g_active_ini_path = "xbsx_config.ini";
 
 std::string Trim(std::string_view sv) {
     size_t a = 0;
@@ -314,9 +315,19 @@ void SetActiveConfig(const EmuConfig& cfg) {
     g_active_cfg = cfg;
 }
 
-const EmuConfig& GetActiveConfig() {
+EmuConfig GetActiveConfig() {
     std::lock_guard<std::mutex> lk(g_cfg_mu);
     return g_active_cfg;
+}
+
+void SetActiveConfigIniPath(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_cfg_mu);
+    g_active_ini_path = path.empty() ? "xbsx_config.ini" : path;
+}
+
+std::string GetActiveConfigIniPath() {
+    std::lock_guard<std::mutex> lk(g_cfg_mu);
+    return g_active_ini_path;
 }
 
 XbsxRuntimeSettings ToRuntimeSettingsAbi(const EmuConfig& cfg, uint32_t dxr_tier) {

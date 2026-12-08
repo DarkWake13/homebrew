@@ -8,6 +8,7 @@
 #include "platform/emu_config.h"
 #include "platform/hle_hud_shader.h"
 #include "platform/hle_input.h"
+#include "platform/overlay_ui.h"
 #include "platform/perf_monitor.h"
 #include "platform/xbsx_abi.h"
 #include "graphics/d3d12_device.h"
@@ -1231,6 +1232,7 @@ HRESULT WINAPI Hle_D3D12XsCreateSwapChainWindow(void* dev, uint32_t width, uint3
         wstyle, win_x, win_y, win_w, win_h, nullptr, nullptr, hi, nullptr);
     if (!s->hwnd) return E_FAIL;
     ::SetWindowLongPtrW(s->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&s->win_closed));
+    overlay::SetTargetGameWindow(s->hwnd, true);
 
     ComPtr<IDXGIFactory4> factory4;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory4)))) return E_FAIL;
@@ -1682,7 +1684,7 @@ HRESULT WINAPI Hle_D3D12XsRenderSceneAndPresent(
 
     // Draw HUD overlay onto swapchain RT
     const EmuConfig acfg = GetActiveConfig();
-    if (hud_text && s->hud_pso && acfg.stats_hud && !(flags & XBSX_PRESENT_NO_HUD)) {
+    if (hud_text && s->hud_pso && overlay::IsMonitorVisible() && acfg.stats_hud && !(flags & XBSX_PRESENT_NO_HUD)) {
         uint8_t* hp = nullptr;
         D3D12_RANGE none{0, 0};
         if (SUCCEEDED(s->hud_up[bb]->Map(0, &none, reinterpret_cast<void**>(&hp))) && hp) {

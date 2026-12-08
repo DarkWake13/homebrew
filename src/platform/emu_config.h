@@ -68,7 +68,9 @@ bool ApplyConfigCliArg(const std::string& arg, EmuConfig* cfg);
 std::string FormatConfigSummary(const EmuConfig& cfg);
 
 void SetActiveConfig(const EmuConfig& cfg);
-const EmuConfig& GetActiveConfig();
+EmuConfig GetActiveConfig();
+void SetActiveConfigIniPath(const std::string& path);
+std::string GetActiveConfigIniPath();
 XbsxRuntimeSettings ToRuntimeSettingsAbi(const EmuConfig& cfg, uint32_t dxr_tier);
 
 } // namespace platform

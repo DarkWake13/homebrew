@@ -1,6 +1,7 @@
 // platform/hle_registry.cpp — HLE export registry + cooperative guest runtime state.
 #include "platform/hle_registry.h"
 #include "platform/hle_input.h"
+#include "platform/overlay_ui.h"
 #include "platform/perf_monitor.h"
 #include "observability/trace.h"
 
@@ -114,15 +115,18 @@ void RegisterRuntimeShims(const RuntimeConfig& cfg) {
     }
     RegisterKernelxAndWin32Shims();
     RegisterD3D12XsShims();
+    RegisterDxgiProxyShims();
     RegisterInputShims();
     RegisterGdkAndAudioShims();
     perf::Init(g_cfg.log_dir);
+    overlay::Init();
     OBS_INFO("platform", "runtime HLE shims ready (pso_cache=%s, guest_base=0x%llx)",
              g_cfg.pso_cache_dir.c_str(),
              static_cast<unsigned long long>(g_cfg.guest_image_base));
 }
 
 void ShutdownRuntimeShims() {
+    overlay::Shutdown();
     ShutdownD3D12Xs();
     ShutdownGdkAndAudioShims();
     ShutdownInputShims();

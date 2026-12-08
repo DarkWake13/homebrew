@@ -18,6 +18,7 @@
 #include "platform/emu_config.h"
 #include "platform/hle_input.h"
 #include "platform/hle_registry.h"
+#include "platform/overlay_ui.h"
 #include "platform/xbsx_abi.h"
 #include "vfs/vfs.h"
 
@@ -103,6 +104,10 @@ int main() {
             scratch.string(), {"gameinput.dll", "xinput1_4.dll"}, cini, &cfg);
         check(!prof.bindings.empty() && fs::exists(cini, ec),
               "AutoConfigureControls writes controls.ini");
+        check(prof.bindings.count("BTN_LB") && prof.bindings.at("BTN_LB") == VK_TAB &&
+                  prof.bindings.count("BTN_RB") && prof.bindings.at("BTN_RB") == 'Q' &&
+                  prof.bindings.count("BTN_LS") && prof.bindings.at("BTN_LS") == VK_LSHIFT,
+              "Default control profile matches GTA VI Xbox <-> GTA V PC mapping");
 
         platform::ClearSyntheticKeyStates();
         platform::SetSyntheticKeyState(VK_SPACE, true);  // default BTN_A
@@ -267,6 +272,13 @@ int main() {
               "xg_xs!XGCreateTextureComputer exported");
         check(platform::LookupHle("acphal.dll", "ApuAlloc", 0) != nullptr,
               "acphal!ApuAlloc exported");
+        check(platform::LookupHle("dxgi.dll", "CreateDXGIFactory2", 0) != nullptr,
+              "dxgi!CreateDXGIFactory2 proxy exported");
+        const bool m0 = platform::overlay::IsMonitorVisible();
+        platform::overlay::ToggleMonitor();
+        const bool m1 = platform::overlay::IsMonitorVisible();
+        platform::overlay::SetMonitorVisible(m0);
+        check(m1 != m0, "F9 monitor overlay visibility toggle works");
 
         using PfnCreateDev = HRESULT (WINAPI*)(const void*, void**);
         using PfnDestroyDev = void (WINAPI*)(void*);

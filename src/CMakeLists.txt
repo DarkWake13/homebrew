@@ -29,11 +29,13 @@ add_library(platform STATIC
   platform/hle_input.cpp
   platform/hle_gdk_surfaces.cpp
   platform/hle_d3d12x.cpp
+  platform/hle_dxgi_proxy.cpp
+  platform/overlay_ui.cpp
   platform/perf_monitor.cpp)
 target_include_directories(platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(platform PRIVATE observability memory vfs graphics shaders)
 if (WIN32)
-  target_link_libraries(platform PRIVATE d3d12 dxgi dxguid)
+  target_link_libraries(platform PRIVATE d3d12 dxgi dxguid user32 gdi32)
 endif()
 
 # Loader: PE/package mapping + four-outcome import resolution + execution host.

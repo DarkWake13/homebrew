@@ -66,6 +66,7 @@ bool HasGuestExited(uint32_t* out_code);
 // Internal subsystem registration hooks (implemented in hle_*.cpp).
 void RegisterKernelxAndWin32Shims();
 void RegisterD3D12XsShims();
+void RegisterDxgiProxyShims();
 void ShutdownD3D12Xs();
 void RegisterGdkAndAudioShims();
 void ShutdownGdkAndAudioShims();
