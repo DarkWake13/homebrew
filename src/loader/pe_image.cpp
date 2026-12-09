@@ -253,12 +253,34 @@ bool ParsePe(const std::string& path, PeInfo* out, std::string* error) {
         info.tls_dir_rva = tls_rva;
         const size_t t = (tls_rva != 0) ? rva2off(tls_rva) : static_cast<size_t>(-1);
         if (t != static_cast<size_t>(-1)) {
-            uint64_t cb_va = 0;
+            uint64_t raw_start_va = 0, raw_end_va = 0, idx_va = 0, cb_va = 0;
+            uint32_t zero_fill = 0;
             if (info.is_pe64) {
-                if (ok(t, 40)) cb_va = r64(t + 24);  // AddressOfCallBacks @ +24
+                if (ok(t, 40)) {
+                    raw_start_va = r64(t + 0);
+                    raw_end_va   = r64(t + 8);
+                    idx_va       = r64(t + 16);
+                    cb_va        = r64(t + 24);
+                    zero_fill    = r32(t + 32);
+                }
             } else {
-                if (ok(t, 24)) cb_va = r32(t + 12);  // AddressOfCallBacks @ +12
+                if (ok(t, 24)) {
+                    raw_start_va = r32(t + 0);
+                    raw_end_va   = r32(t + 4);
+                    idx_va       = r32(t + 8);
+                    cb_va        = r32(t + 12);
+                    zero_fill    = r32(t + 16);
+                }
             }
+            if (raw_start_va >= info.image_base && raw_end_va >= raw_start_va &&
+                (raw_end_va - info.image_base) <= info.size_of_image) {
+                info.tls_raw_start_rva = static_cast<uint32_t>(raw_start_va - info.image_base);
+                info.tls_raw_end_rva   = static_cast<uint32_t>(raw_end_va - info.image_base);
+            }
+            if (idx_va >= info.image_base && (idx_va - info.image_base) + 4 <= info.size_of_image) {
+                info.tls_index_rva = static_cast<uint32_t>(idx_va - info.image_base);
+            }
+            info.tls_zero_fill = zero_fill;
             if (cb_va != 0 && cb_va >= info.image_base) {
                 const uint32_t cb_rva = static_cast<uint32_t>(cb_va - info.image_base);
                 size_t c = rva2off(cb_rva);

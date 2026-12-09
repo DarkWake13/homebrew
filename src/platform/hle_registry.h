@@ -51,6 +51,26 @@ using GuestExportResolverFn = void* (*)(void* ctx, std::string_view module,
 void SetGuestExportResolver(GuestExportResolverFn fn, void* ctx);
 void* ResolveGuestExport(std::string_view module, std::string_view name, uint16_t ordinal);
 
+using GuestModuleResolverFn = void* (*)(void* ctx, std::string_view module);
+void SetGuestModuleResolver(GuestModuleResolverFn fn, void* ctx);
+void* ResolveGuestModuleBase(std::string_view module);
+
+using GuestAddrLookupFn = void* (*)(void* ctx, const void* addr, std::string* out_name);
+void SetGuestAddrLookup(GuestAddrLookupFn fn, void* ctx);
+void* ResolveGuestModuleBaseByAddress(const void* addr, std::string* out_name = nullptr);
+
+using GuestThreadInitFn = void (*)(void* ctx);
+void SetGuestThreadInitHook(GuestThreadInitFn fn, void* ctx);
+void InvokeGuestThreadInitHook();
+void SetGuestTlsSyncHook(GuestThreadInitFn fn, void* ctx);
+void InvokeGuestTlsSyncHook();
+
+#ifdef _WIN32
+using GuestCrashFilterFn = long (*)(void* exception_pointers, void* ctx);
+void SetGuestCrashFilter(GuestCrashFilterFn fn, void* ctx);
+long InvokeGuestCrashFilter(void* exception_pointers);
+#endif
+
 // Optional runtime hook called by BindImportsEx before HostDll GetProcAddress
 // so CRT exit() / _exit() return cleanly from the guest worker thread.
 void* LookupHostOverride(std::string_view module, std::string_view name);
@@ -71,5 +91,7 @@ void ShutdownD3D12Xs();
 void RegisterGdkAndAudioShims();
 void ShutdownGdkAndAudioShims();
 void QueryHostCpuAndRam(double* out_cpu_pct, uint64_t* out_rss_bytes);
+void DumpCrashDiagnostics(const uint64_t* addrs, size_t count);
+void TraceImportCall(const char* tag, const void* caller);
 
 } // namespace platform

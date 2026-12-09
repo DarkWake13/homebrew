@@ -257,6 +257,11 @@ public:
             AddRef();
             return S_OK;
         }
+        OBS_WARN("input",
+                 "IGameInput::QueryInterface unknown {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                 static_cast<unsigned long>(riid.Data1), riid.Data2, riid.Data3,
+                 riid.Data4[0], riid.Data4[1], riid.Data4[2], riid.Data4[3],
+                 riid.Data4[4], riid.Data4[5], riid.Data4[6], riid.Data4[7]);
         *ppvObj = nullptr;
         return E_NOINTERFACE;
     }
@@ -296,35 +301,42 @@ public:
         if (r) *r = nullptr;
         return GAMEINPUT_E_READING_NOT_FOUND;
     }
-    HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice*, GameInputKind, float, void*,
+    HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice*, GameInputKind kind, float, void*,
                                                       GameInputReadingCallback,
                                                       GameInputCallbackToken* tok) override {
+        OBS_INFO("input", "IGameInput::RegisterReadingCallback(kind=0x%x)", static_cast<unsigned>(kind));
         if (tok) *tok = ++next_tok_;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE RegisterDeviceCallback(IGameInputDevice*, GameInputKind, GameInputDeviceStatus,
-                                                     GameInputEnumerationKind, void* ctx,
+    HRESULT STDMETHODCALLTYPE RegisterDeviceCallback(IGameInputDevice*, GameInputKind kind, GameInputDeviceStatus status,
+                                                     GameInputEnumerationKind enum_kind, void* ctx,
                                                      GameInputDeviceCallback cb,
                                                      GameInputCallbackToken* tok) override {
         (void)ctx; (void)cb;
+        OBS_INFO("input", "IGameInput::RegisterDeviceCallback(kind=0x%x, status=0x%x, enum=%d, cb=%p)",
+                 static_cast<unsigned>(kind), static_cast<unsigned>(status),
+                 static_cast<int>(enum_kind), reinterpret_cast<void*>(cb));
         if (tok) *tok = ++next_tok_;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE RegisterSystemButtonCallback(IGameInputDevice*, GameInputSystemButtons, void*,
                                                            GameInputSystemButtonCallback,
                                                            GameInputCallbackToken* tok) override {
+        OBS_INFO("input", "IGameInput::RegisterSystemButtonCallback");
         if (tok) *tok = ++next_tok_;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE RegisterKeyboardLayoutCallback(IGameInputDevice*, void*,
                                                              GameInputKeyboardLayoutCallback,
                                                              GameInputCallbackToken* tok) override {
+        OBS_INFO("input", "IGameInput::RegisterKeyboardLayoutCallback");
         if (tok) *tok = ++next_tok_;
         return S_OK;
     }
     void STDMETHODCALLTYPE StopCallback(GameInputCallbackToken) override {}
     bool STDMETHODCALLTYPE UnregisterCallback(GameInputCallbackToken, uint64_t) override { return true; }
     HRESULT STDMETHODCALLTYPE CreateDispatcher(IGameInputDispatcher** d) override {
+        OBS_WARN("input", "IGameInput::CreateDispatcher called (returning E_NOTIMPL)");
         if (d) *d = nullptr;
         return E_NOTIMPL;
     }

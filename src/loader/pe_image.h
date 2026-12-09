@@ -61,11 +61,16 @@ struct PeInfo {
     std::vector<PeExport>  exports;
     std::vector<PeReloc>   relocs;
 
-    // Execution-prep directories (steps 5/7). The loader must run every TLS
-    // callback before the entry point, and hand the exception (.pdata) table to
-    // RtlAddFunctionTable so SEH/stack-unwinding works for the mapped image.
+    // Execution-prep directories (steps 5/7). The loader must initialize the PE
+    // TLS template/slot (_tls_index + TEB ThreadLocalStoragePointer), run every
+    // TLS callback before the entry point, and hand the exception (.pdata)
+    // table to RtlAddFunctionTable so SEH/stack-unwinding works.
     std::vector<uint32_t>  tls_callbacks;       // callback RVAs (converted from VAs)
     uint32_t               tls_dir_rva = 0;     // IMAGE_TLS_DIRECTORY RVA (0 if none)
+    uint32_t               tls_raw_start_rva = 0;
+    uint32_t               tls_raw_end_rva = 0;
+    uint32_t               tls_index_rva = 0;
+    uint32_t               tls_zero_fill = 0;
     uint32_t               exception_dir_rva = 0;  // .pdata RVA (RUNTIME_FUNCTION[])
     uint32_t               exception_count = 0;    // number of RUNTIME_FUNCTION entries
 };

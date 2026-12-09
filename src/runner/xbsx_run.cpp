@@ -155,6 +155,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[xbsx_run] config: %s\n", platform::FormatConfigSummary(cfg).c_str());
+    std::fflush(stdout);
     if (show_only) {
         std::fflush(stdout);
         return 0;

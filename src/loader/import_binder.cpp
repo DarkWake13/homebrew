@@ -29,6 +29,113 @@ namespace {
 
 std::mutex g_stub_mu;
 std::vector<std::string> g_stub_tags;
+std::mutex g_trace_mu;
+std::vector<std::string> g_trace_tags;
+
+void __cdecl OnTraceImportHit(uint32_t trace_id, const void* caller) {
+    const char* tag = "<imp>";
+    {
+        std::lock_guard<std::mutex> lk(g_trace_mu);
+        if (trace_id < g_trace_tags.size()) {
+            tag = g_trace_tags[trace_id].c_str();
+        }
+    }
+    platform::TraceImportCall(tag, caller);
+}
+
+bool ShouldSkipTrace(std::string_view name) {
+    if (name.empty()) return false;
+    static const char* const kSkip[] = {
+        "EnterCriticalSection", "LeaveCriticalSection", "TryEnterCriticalSection",
+        "InitializeCriticalSection", "InitializeCriticalSectionEx", "InitializeCriticalSectionAndSpinCount",
+        "DeleteCriticalSection", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+        "AcquireSRWLockShared", "ReleaseSRWLockShared", "InitializeSRWLock",
+        "TlsGetValue", "TlsSetValue", "FlsGetValue", "FlsSetValue",
+        "GetLastError", "SetLastError", "GetCurrentThreadId", "GetCurrentProcessId",
+        "QueryPerformanceCounter", "GetTickCount64", "GetSystemTimeAsFileTime",
+        "GetSystemTimePreciseAsFileTime", "EncodePointer", "DecodePointer",
+        "HeapAlloc", "HeapFree", "HeapReAlloc", "HeapSize",
+        "malloc", "calloc", "realloc", "free", "_malloc_base", "_calloc_base", "_realloc_base", "_free_base",
+        "memcpy", "memmove", "memset", "memcmp", "strlen", "wcslen", "strcmp", "strncmp",
+        "InterlockedPushEntrySList", "InterlockedPopEntrySList", "InterlockedFlushSList",
+    };
+    for (const char* s : kSkip) {
+        if (name == s) return true;
+    }
+    return false;
+}
+
+uint64_t AllocateTraceWrapper(StubThunkPool* pool, const std::string& tag, uint64_t real_target) {
+    if (!pool || real_target == 0) return real_target;
+    constexpr size_t kTraceStride = 128;
+    if (!pool->code_page) {
+        pool->capacity_bytes = 256u * 1024u;
+        pool->code_page = static_cast<uint8_t*>(
+            ::VirtualAlloc(nullptr, pool->capacity_bytes,
+                           MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!pool->code_page) return real_target;
+    }
+    if ((pool->used_slots + 1) * kTraceStride > pool->capacity_bytes) return real_target;
+
+    DWORD old_prot = 0;
+    ::VirtualProtect(pool->code_page, pool->capacity_bytes, PAGE_READWRITE, &old_prot);
+
+    uint32_t tid = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_trace_mu);
+        tid = static_cast<uint32_t>(g_trace_tags.size());
+        g_trace_tags.push_back(tag);
+    }
+    const uint64_t hook_fn = reinterpret_cast<uint64_t>(&OnTraceImportHit);
+
+    uint8_t* dst = pool->code_page + pool->used_slots * kTraceStride;
+    std::memset(dst, 0xCC, kTraceStride);
+    size_t o = 0;
+    // pushfq; push rax,rcx,rdx,r8,r9,r10,r11
+    dst[o++] = 0x9C;
+    dst[o++] = 0x50; dst[o++] = 0x51; dst[o++] = 0x52;
+    dst[o++] = 0x41; dst[o++] = 0x50;
+    dst[o++] = 0x41; dst[o++] = 0x51;
+    dst[o++] = 0x41; dst[o++] = 0x52;
+    dst[o++] = 0x41; dst[o++] = 0x53;
+    // sub rsp, 0x68
+    dst[o++] = 0x48; dst[o++] = 0x83; dst[o++] = 0xEC; dst[o++] = 0x68;
+    // movdqu [rsp+0x20..0x50], xmm0..xmm3
+    dst[o++] = 0xF3; dst[o++] = 0x0F; dst[o++] = 0x7F; dst[o++] = 0x44; dst[o++] = 0x24; dst[o++] = 0x20;
+    dst[o++] = 0xF3; dst[o++] = 0x0F; dst[o++] = 0x7F; dst[o++] = 0x4C; dst[o++] = 0x24; dst[o++] = 0x30;
+    dst[o++] = 0xF3; dst[o++] = 0x0F; dst[o++] = 0x7F; dst[o++] = 0x54; dst[o++] = 0x24; dst[o++] = 0x40;
+    dst[o++] = 0xF3; dst[o++] = 0x0F; dst[o++] = 0x7F; dst[o++] = 0x5C; dst[o++] = 0x24; dst[o++] = 0x50;
+    // mov ecx, tid
+    dst[o++] = 0xB9;
+    std::memcpy(dst + o, &tid, 4); o += 4;
+    // mov rdx, [rsp + 0xA8]
+    dst[o++] = 0x48; dst[o++] = 0x8B; dst[o++] = 0x94; dst[o++] = 0x24;
+    dst[o++] = 0xA8; dst[o++] = 0x00; dst[o++] = 0x00; dst[o++] = 0x00;
+    // mov rax, hook_fn; call rax
+    dst[o++] = 0x48; dst[o++] = 0xB8;
+    std::memcpy(dst + o, &hook_fn, 8); o += 8;
+    dst[o++] = 0xFF; dst[o++] = 0xD0;
+    // movdqu xmm3..xmm0, [rsp+0x50..0x20]
+    dst[o++] = 0xF3; dst[o++] = 0x0F; dst[o++] = 0x6F; dst[o++] = 0x5C; dst[o++] = 0x24; dst[o++] = 0x50;
+    dst[o++] = 0xF3; dst[o++] = 0x0F; dst[o++] = 0x6F; dst[o++] = 0x54; dst[o++] = 0x24; dst[o++] = 0x40;
+    dst[o++] = 0xF3; dst[o++] = 0x0F; dst[o++] = 0x6F; dst[o++] = 0x4C; dst[o++] = 0x24; dst[o++] = 0x30;
+    dst[o++] = 0xF3; dst[o++] = 0x0F; dst[o++] = 0x6F; dst[o++] = 0x44; dst[o++] = 0x24; dst[o++] = 0x20;
+    // add rsp, 0x68
+    dst[o++] = 0x48; dst[o++] = 0x83; dst[o++] = 0xC4; dst[o++] = 0x68;
+    // pop r11..rax; popfq
+    dst[o++] = 0x41; dst[o++] = 0x5B;
+    dst[o++] = 0x41; dst[o++] = 0x5A;
+    dst[o++] = 0x41; dst[o++] = 0x59;
+    dst[o++] = 0x41; dst[o++] = 0x58;
+    dst[o++] = 0x5A; dst[o++] = 0x59; dst[o++] = 0x58;
+    dst[o++] = 0x9D;
+    // jmp qword ptr [rip + 0]; <real_target>
+    dst[o++] = 0xFF; dst[o++] = 0x25; dst[o++] = 0x00; dst[o++] = 0x00; dst[o++] = 0x00; dst[o++] = 0x00;
+    std::memcpy(dst + o, &real_target, 8); o += 8;
+
+    ++pool->used_slots;
+    return reinterpret_cast<uint64_t>(dst);
+}
 
 uint64_t __cdecl OnStubThunkHit(uint32_t slot_id) {
     std::string tag = "<unknown>";
@@ -52,9 +159,9 @@ uint32_t RegisterStubTag(const std::string& tag) {
 
 uint64_t AllocateThunkSlot(StubThunkPool* pool, const std::string& tag) {
     if (!pool) return 0;
-    constexpr size_t kSlotStride = 32;
+    constexpr size_t kSlotStride = 128;
     if (!pool->code_page) {
-        pool->capacity_bytes = 65536;  // 2048 thunks per image
+        pool->capacity_bytes = 256u * 1024u;
         pool->code_page = static_cast<uint8_t*>(
             ::VirtualAlloc(nullptr, pool->capacity_bytes,
                            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -197,6 +304,15 @@ BindStats BindImportsEx(MappedImage& img, const PeInfo& pe, StubThunkPool* thunk
             ++st.trapped;
         } else {
             ++st.bound;
+            const bool trace_bvh = (_strnicmp(imp.module.c_str(), "xboxbvh", 7) == 0) ||
+                                   (pe.is_dll && pe.imports.size() == 57 && game_addr == 0);
+            if (((!pe.is_dll && game_addr == 0) || trace_bvh) && thunks && !ShouldSkipTrace(imp.name)) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (::VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) &&
+                    (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+                    addr = AllocateTraceWrapper(thunks, MakeTag(imp), addr);
+                }
+            }
         }
 
         if (imp.iat_rva != 0 && imp.iat_rva <= img.size &&

@@ -37,6 +37,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -347,9 +348,11 @@ struct D3D12XsState {
     bool InitLocked() {
         if (initialized) return true;
 
+        OBS_INFO("d3d12_xs", "InitLocked: probing best GPU...");
         const gfx::DeviceInfo probe = gfx::CreateBestDevice();
         gpu_upload_supported = probe.gpu_upload_heaps;
         memory::SetGpuUploadSupported(gpu_upload_supported);
+        OBS_INFO("d3d12_xs", "InitLocked: probe done (%s), creating DXGIFactory...", probe.adapter.c_str());
 
         ComPtr<IDXGIFactory4> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
@@ -385,6 +388,7 @@ struct D3D12XsState {
             }
         }
         if (!device) return false;
+        OBS_INFO("d3d12_xs", "InitLocked: D3D12CreateDevice OK (%s)", gpu_name.c_str());
 
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1871,18 +1875,780 @@ HRESULT WINAPI Hle_D3D12XsCheckRayTracingSupport(void* dev, uint32_t* out_dxr_ti
     return S_OK;
 }
 
+struct ComProxy {
+    void** vtbl;        // +0x00
+    IUnknown* real;     // +0x08
+    void** real_vtbl;   // +0x10
+    uint32_t max_slots; // +0x18
+    const char* iface;  // +0x20
+};
+
+std::mutex g_proxy_set_mu;
+std::unordered_set<uintptr_t> g_proxy_set;
+
+ComProxy* AsComProxy(uint64_t addr) {
+    if (addr < 0x10000ull || (addr & 7u) != 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_proxy_set_mu);
+    if (g_proxy_set.find(static_cast<uintptr_t>(addr)) != g_proxy_set.end()) {
+        return reinterpret_cast<ComProxy*>(static_cast<uintptr_t>(addr));
+    }
+    return nullptr;
+}
+
+HRESULT WINAPI ComProxyNoopStub(IUnknown* self) {
+    (void)self;
+    return S_OK;
+}
+
+constexpr size_t kMaxDeviceProxySlots = 200;
+void* g_device_proxy_vtbl[kMaxDeviceProxySlots]{};
+
+void* WrapComProxy(void* raw_obj, const char* iface_name, uint32_t max_slots);
+
+static bool SafeReadMem(uint64_t addr, void* out, size_t n);
+
+struct DescHeapMeta {
+    IUnknown* real_heap = nullptr;
+    uint64_t  guest_cpu_base = 0;
+    uint64_t  real_cpu_base = 0;
+    uint64_t  real_gpu_base = 0;
+    uint64_t  span_bytes = 0;
+};
+
+std::mutex g_desc_heap_mu;
+std::vector<DescHeapMeta> g_desc_heaps;
+
+uint64_t TranslateGuestCpuHandle(uint64_t h) {
+    if (h < 0x10000ull) return h;
+    std::lock_guard<std::mutex> lk(g_desc_heap_mu);
+    for (const auto& m : g_desc_heaps) {
+        if (m.guest_cpu_base != 0 && h >= m.guest_cpu_base && h < m.guest_cpu_base + m.span_bytes) {
+            return m.real_cpu_base + (h - m.guest_cpu_base);
+        }
+    }
+    return h;
+}
+
+HRESULT WINAPI Hle_Device_CreateShaderResourceViewX(IUnknown* real_dev,
+                                                   const D3D12_RESOURCE_DESC* res_desc,
+                                                   const D3D12_SHADER_RESOURCE_VIEW_DESC* srv_desc,
+                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    (void)res_desc;
+    D3D12_CPU_DESCRIPTOR_HANDLE tx{};
+    tx.ptr = TranslateGuestCpuHandle(dest.ptr);
+    static_cast<ID3D12Device*>(real_dev)->CreateShaderResourceView(nullptr, srv_desc, tx);
+    OBS_INFO("d3d12_xs", "CreateShaderResourceViewX(fmt=%d dim=%d dest=0x%llx->0x%llx) -> 0",
+             srv_desc ? static_cast<int>(srv_desc->Format) : -1,
+             srv_desc ? static_cast<int>(srv_desc->ViewDimension) : -1,
+             static_cast<unsigned long long>(dest.ptr),
+             static_cast<unsigned long long>(tx.ptr));
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_Device_CreateDescriptorHeap(IUnknown* real_dev,
+                                                const D3D12_DESCRIPTOR_HEAP_DESC* desc,
+                                                REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    auto* dev = static_cast<ID3D12Device*>(real_dev);
+    D3D12_DESCRIPTOR_HEAP_DESC clean_desc{};
+    if (desc) {
+        clean_desc = *desc;
+        if (clean_desc.NodeMask == 0) clean_desc.NodeMask = 1;
+    }
+    void* raw = nullptr;
+    HRESULT hr = dev->CreateDescriptorHeap(desc ? &clean_desc : nullptr, riid, &raw);
+    if (hr == E_INVALIDARG && desc && clean_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        (clean_desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && clean_desc.NumDescriptors > 1000000u) {
+        clean_desc.NumDescriptors = 1000000u;
+        hr = dev->CreateDescriptorHeap(&clean_desc, riid, &raw);
+        if (hr == E_INVALIDARG) {
+            clean_desc.NumDescriptors = 500000u;
+            hr = dev->CreateDescriptorHeap(&clean_desc, riid, &raw);
+        }
+    }
+    uint64_t guest_cpu = 0;
+    uint64_t real_cpu = 0;
+    uint64_t real_gpu = 0;
+    uint64_t span = 0;
+    if (SUCCEEDED(hr) && raw) {
+        auto* dh = static_cast<ID3D12DescriptorHeap*>(raw);
+        real_cpu = dh->GetCPUDescriptorHandleForHeapStart().ptr;
+        if (clean_desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+            real_gpu = dh->GetGPUDescriptorHandleForHeapStart().ptr;
+        }
+        if (desc) {
+            uint64_t q[4]{};
+            if (SafeReadMem(reinterpret_cast<uint64_t>(desc), q, sizeof(q))) {
+                const UINT orig_num = desc->NumDescriptors;
+                const UINT inc = dev->GetDescriptorHandleIncrementSize(clean_desc.Type);
+                if (q[2] >= 0x10000ull && q[2] < 0x7FFF00000000ull &&
+                    q[3] > 0 && q[3] == static_cast<uint64_t>(orig_num) * inc) {
+                    guest_cpu = q[2];
+                    span = static_cast<uint64_t>(clean_desc.NumDescriptors) * inc;
+                    std::lock_guard<std::mutex> lk(g_desc_heap_mu);
+                    g_desc_heaps.push_back(DescHeapMeta{
+                        static_cast<IUnknown*>(raw), guest_cpu, real_cpu, real_gpu, span});
+                }
+            }
+        }
+        *ppv = WrapComProxy(raw, "ID3D12DescriptorHeap", 11);
+    }
+    InvokeGuestTlsSyncHook();
+    OBS_INFO("d3d12_xs",
+             "CreateDescriptorHeap(type=%d num=%u flags=0x%x) -> hr=0x%08lx real_cpu=0x%llx guest_cpu=0x%llx",
+             static_cast<int>(clean_desc.Type), clean_desc.NumDescriptors,
+             static_cast<unsigned>(clean_desc.Flags), static_cast<unsigned long>(hr),
+             static_cast<unsigned long long>(real_cpu),
+             static_cast<unsigned long long>(guest_cpu));
+    return hr;
+}
+
+uint64_t WINAPI Hle_Device_GetAdapterLuid(IUnknown* real_dev) {
+    const LUID l = static_cast<ID3D12Device*>(real_dev)->GetAdapterLuid();
+    uint64_t u = 0;
+    std::memcpy(&u, &l, sizeof(u));
+    return u;
+}
+
+D3D12_RESOURCE_DESC SanitizeXboxResourceDesc(const D3D12_RESOURCE_DESC& in) {
+    D3D12_RESOURCE_DESC out = in;
+    if (out.MipLevels == 0 && out.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        out.MipLevels = 1;
+    }
+    if (out.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        out.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    } else if (static_cast<UINT>(out.Layout) > static_cast<UINT>(D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)) {
+        out.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    }
+    // Strip Xbox-only extended flags above standard Desktop D3D12 bits; keep core desktop flags
+    constexpr UINT kDesktopResourceFlagsMask =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+        D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER |
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+        D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY |
+        D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY;
+    out.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<UINT>(out.Flags) & kDesktopResourceFlagsMask);
+    if (out.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        out.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            static_cast<UINT>(out.Flags) & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                             D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
+    }
+    return out;
+}
+
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Hle_Device_GetResourceAllocationInfo(
+    IUnknown* real_dev, D3D12_RESOURCE_ALLOCATION_INFO* out_info,
+    UINT visible_mask, UINT num_descs, const D3D12_RESOURCE_DESC* descs) {
+    if (!out_info) return nullptr;
+    auto* dev = static_cast<ID3D12Device*>(real_dev);
+    D3D12_RESOURCE_ALLOCATION_INFO info{UINT64_MAX, 0};
+    if (descs && num_descs > 0 && num_descs <= 64) {
+        std::vector<D3D12_RESOURCE_DESC> clean(num_descs);
+        for (UINT i = 0; i < num_descs; ++i) {
+            clean[i] = SanitizeXboxResourceDesc(descs[i]);
+        }
+        info = dev->GetResourceAllocationInfo(visible_mask, num_descs, clean.data());
+        if (info.SizeInBytes == UINT64_MAX) {
+            UINT64 total = 0;
+            for (UINT i = 0; i < num_descs; ++i) {
+                const auto& d = clean[i];
+                const UINT64 w = d.Width ? d.Width : 1;
+                const UINT64 h = d.Height ? d.Height : 1;
+                const UINT64 z = (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && d.DepthOrArraySize)
+                                     ? d.DepthOrArraySize : 1;
+                const UINT64 slices = (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D && d.DepthOrArraySize)
+                                          ? d.DepthOrArraySize : 1;
+                const UINT64 approx = (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+                                          ? w : (w * h * z * slices * 4ull);
+                total += (approx + 65535ull) & ~65535ull;
+            }
+            info.SizeInBytes = total ? total : 65536ull;
+            info.Alignment = 65536ull;
+        }
+        OBS_INFO("d3d12_xs",
+                 "GetResourceAllocationInfo(n=%u d0={dim=%d w=%llu h=%u dep=%u mip=%u fmt=%d lay=%d flags=0x%x}) -> size=0x%llx align=0x%llx",
+                 num_descs, static_cast<int>(descs[0].Dimension),
+                 static_cast<unsigned long long>(descs[0].Width), descs[0].Height,
+                 descs[0].DepthOrArraySize, descs[0].MipLevels,
+                 static_cast<int>(descs[0].Format), static_cast<int>(descs[0].Layout),
+                 static_cast<unsigned>(descs[0].Flags),
+                 static_cast<unsigned long long>(info.SizeInBytes),
+                 static_cast<unsigned long long>(info.Alignment));
+    } else {
+        info = dev->GetResourceAllocationInfo(visible_mask, num_descs, descs);
+    }
+    *out_info = info;
+    return out_info;
+}
+
+uint64_t WINAPI Hle_DescHeap_GetCpuStart(IUnknown* real_heap) {
+    {
+        std::lock_guard<std::mutex> lk(g_desc_heap_mu);
+        for (const auto& m : g_desc_heaps) {
+            if (m.real_heap == real_heap && m.guest_cpu_base != 0) {
+                return m.guest_cpu_base;
+            }
+        }
+    }
+    return static_cast<ID3D12DescriptorHeap*>(real_heap)->GetCPUDescriptorHandleForHeapStart().ptr;
+}
+
+uint64_t WINAPI Hle_DescHeap_GetGpuStart(IUnknown* real_heap) {
+    return static_cast<ID3D12DescriptorHeap*>(real_heap)->GetGPUDescriptorHandleForHeapStart().ptr;
+}
+
+void WINAPI Hle_Device_CopyDescriptors(IUnknown* real_dev,
+                                         UINT num_dest_ranges,
+                                         const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts,
+                                         const UINT* dest_sizes,
+                                         UINT num_src_ranges,
+                                         const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts,
+                                         const UINT* src_sizes,
+                                         D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> dst_tx(num_dest_ranges);
+    for (UINT i = 0; i < num_dest_ranges; ++i) {
+        dst_tx[i].ptr = TranslateGuestCpuHandle(dest_starts[i].ptr);
+    }
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> src_tx(num_src_ranges);
+    for (UINT i = 0; i < num_src_ranges; ++i) {
+        src_tx[i].ptr = TranslateGuestCpuHandle(src_starts[i].ptr);
+    }
+    static_cast<ID3D12Device*>(real_dev)->CopyDescriptors(
+        num_dest_ranges, num_dest_ranges ? dst_tx.data() : nullptr, dest_sizes,
+        num_src_ranges, num_src_ranges ? src_tx.data() : nullptr, src_sizes, type);
+}
+
+void WINAPI Hle_CmdList_OMSetRenderTargets(IUnknown* real_list, UINT num_rtv,
+                                           const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
+                                           BOOL rts_single_handle,
+                                           const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_tx[16]{};
+    const UINT cnt = (num_rtv <= 16) ? num_rtv : 16;
+    if (rtvs && cnt > 0) {
+        const UINT n_read = rts_single_handle ? 1u : cnt;
+        for (UINT i = 0; i < n_read; ++i) {
+            rtv_tx[i].ptr = TranslateGuestCpuHandle(rtvs[i].ptr);
+        }
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv_tx{};
+    if (dsv) dsv_tx.ptr = TranslateGuestCpuHandle(dsv->ptr);
+    static_cast<ID3D12GraphicsCommandList*>(real_list)->OMSetRenderTargets(
+        cnt, (rtvs && cnt > 0) ? rtv_tx : nullptr, rts_single_handle, dsv ? &dsv_tx : nullptr);
+}
+
+void WINAPI Hle_CmdList_SetDescriptorHeaps(IUnknown* real_list, UINT num_heaps,
+                                           ID3D12DescriptorHeap* const* heaps) {
+    ID3D12DescriptorHeap* unwrapped[16]{};
+    const UINT count = (num_heaps <= 16) ? num_heaps : 16;
+    for (UINT i = 0; i < count; ++i) {
+        ID3D12DescriptorHeap* h = heaps ? heaps[i] : nullptr;
+        if (ComProxy* px = AsComProxy(reinterpret_cast<uintptr_t>(h))) {
+            h = reinterpret_cast<ID3D12DescriptorHeap*>(px->real);
+        }
+        unwrapped[i] = h;
+    }
+    static_cast<ID3D12GraphicsCommandList*>(real_list)->SetDescriptorHeaps(count, unwrapped);
+}
+
+HRESULT WINAPI Hle_Device_SetFrameIntervalX(IUnknown* real_dev, void* pOutput, UINT frame_interval_us,
+                                             UINT period, UINT flags) {
+    (void)real_dev;
+    OBS_INFO("d3d12_xs", "SetFrameIntervalX(out=%p, interval_us=%u, period=%u, flags=0x%x) -> S_OK",
+             pOutput, frame_interval_us, period, flags);
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_Device_ScheduleFrameEventX(IUnknown* real_dev, UINT event_origin, UINT64 offset,
+                                                HANDLE hEvent, UINT flags) {
+    (void)real_dev;
+    if (hEvent && hEvent != INVALID_HANDLE_VALUE) {
+        ::SetEvent(hEvent);
+    }
+    OBS_INFO("d3d12_xs", "ScheduleFrameEventX(origin=%u, offset=%llu, hEvent=%p, flags=0x%x) -> S_OK",
+             event_origin, static_cast<unsigned long long>(offset), hEvent, flags);
+    return S_OK;
+}
+
+HRESULT WINAPI Hle_Device_WaitFrameEventX(IUnknown* real_dev, UINT event_origin, UINT64 offset,
+                                            UINT timeout_ms, void* out_token) {
+    (void)real_dev;
+    (void)event_origin;
+    (void)offset;
+    (void)timeout_ms;
+    if (out_token) std::memset(out_token, 0, 8);
+    return S_OK;
+}
+
+class HleDxgiDevice final : public IDXGIDevice {
+public:
+    explicit HleDxgiDevice(IUnknown* dev) : dev_(dev) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIDevice)) {
+            *ppv = static_cast<IDXGIDevice*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return dev_ ? dev_->QueryInterface(riid, ppv) : E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID n, UINT sz, const void* d) override {
+        (void)n; (void)sz; (void)d; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID n, const IUnknown* u) override {
+        (void)n; (void)u; return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID n, UINT* sz, void* d) override {
+        (void)n; (void)sz; (void)d; return DXGI_ERROR_NOT_FOUND;
+    }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** ppParent) override {
+        IDXGIAdapter* ad = nullptr;
+        if (FAILED(GetAdapter(&ad)) || !ad) return E_FAIL;
+        const HRESULT hr = ad->GetParent(riid, ppParent);
+        ad->Release();
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetAdapter(IDXGIAdapter** pAdapter) override {
+        if (!pAdapter) return E_POINTER;
+        auto& s = GetState();
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.adapter3) return E_FAIL;
+        return s.adapter3.CopyTo(pAdapter);
+    }
+    HRESULT STDMETHODCALLTYPE CreateSurface(const DXGI_SURFACE_DESC*, UINT, DXGI_USAGE,
+                                            const DXGI_SHARED_RESOURCE*, IDXGISurface**) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE QueryResourceResidency(IUnknown* const*, DXGI_RESIDENCY* r, UINT n) override {
+        for (UINT i = 0; i < n; ++i) r[i] = DXGI_RESIDENCY_FULLY_RESIDENT;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetGPUThreadPriority(INT p) override { priority_ = p; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetGPUThreadPriority(INT* p) override {
+        if (!p) return E_POINTER; *p = priority_; return S_OK;
+    }
+private:
+    std::atomic<ULONG> ref_{1};
+    ComPtr<IUnknown> dev_;
+    INT priority_ = 0;
+};
+
+HRESULT WINAPI Hle_Device_QueryInterface(IUnknown* real_dev, REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (riid == __uuidof(IDXGIDevice)) {
+        *ppv = static_cast<IDXGIDevice*>(new HleDxgiDevice(real_dev));
+        OBS_INFO("d3d12_xs", "ID3D12Device::QueryInterface(IID_IDXGIDevice) -> S_OK (%p)", *ppv);
+        return S_OK;
+    }
+    void* raw = nullptr;
+    const HRESULT hr = real_dev->QueryInterface(riid, &raw);
+    OBS_INFO("d3d12_xs", "ID3D12Device::QueryInterface({%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}) -> hr=0x%08lx",
+             static_cast<unsigned long>(riid.Data1), riid.Data2, riid.Data3,
+             riid.Data4[0], riid.Data4[1], riid.Data4[2], riid.Data4[3],
+             riid.Data4[4], riid.Data4[5], riid.Data4[6], riid.Data4[7],
+             static_cast<unsigned long>(hr));
+    if (SUCCEEDED(hr) && raw) {
+        *ppv = WrapComProxy(raw, "ID3D12Device", 44);
+    }
+    InvokeGuestTlsSyncHook();
+    return hr;
+}
+HRESULT WINAPI Hle_Device_CreateCommandListX(IUnknown* real_dev, const void* desc_or_node,
+                                             ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso,
+                                             REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    auto* dev = static_cast<ID3D12Device*>(real_dev);
+    D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (reinterpret_cast<uintptr_t>(desc_or_node) > 0x10000ull) {
+        const auto* w = static_cast<const uint32_t*>(desc_or_node);
+        if (w[0] <= 3) type = static_cast<D3D12_COMMAND_LIST_TYPE>(w[0]);
+    }
+    if (ComProxy* apx = AsComProxy(reinterpret_cast<uintptr_t>(alloc))) {
+        alloc = reinterpret_cast<ID3D12CommandAllocator*>(apx->real);
+    }
+    if (ComProxy* ppx = AsComProxy(reinterpret_cast<uintptr_t>(pso))) {
+        pso = reinterpret_cast<ID3D12PipelineState*>(ppx->real);
+    }
+    void* raw = nullptr;
+    HRESULT hr = dev->CreateCommandList(0, type, alloc, pso, riid, &raw);
+    if (hr == E_NOINTERFACE) {
+        hr = dev->CreateCommandList(0, type, alloc, pso, __uuidof(ID3D12GraphicsCommandList6), &raw);
+    }
+    if (FAILED(hr)) {
+        hr = dev->CreateCommandList(0, type, alloc, pso, __uuidof(ID3D12GraphicsCommandList), &raw);
+    }
+    if (SUCCEEDED(hr) && raw) {
+        *ppv = WrapComProxy(raw, "ID3D12GraphicsCommandList", 60);
+    }
+    InvokeGuestTlsSyncHook();
+    if (FAILED(hr)) {
+        OBS_WARN("d3d12_xs", "CreateCommandListX(type=%d alloc=%p) -> hr=0x%08lx",
+                 static_cast<int>(type), static_cast<void*>(alloc), static_cast<unsigned long>(hr));
+    }
+    return hr;
+}
+
+class HleDummyPipelineState final : public ID3D12PipelineState {
+public:
+    explicit HleDummyPipelineState(IUnknown* dev) : dev_(dev) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) ||
+            riid == __uuidof(ID3D12DeviceChild) || riid == __uuidof(ID3D12PipelineState)) {
+            *ppv = static_cast<ID3D12PipelineState*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return DXGI_ERROR_NOT_FOUND; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppv) override {
+        return dev_ ? dev_->QueryInterface(riid, ppv) : E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** ppBlob) override {
+        if (ppBlob) *ppBlob = nullptr;
+        return E_NOTIMPL;
+    }
+private:
+    std::atomic<ULONG> ref_{1};
+    IUnknown* dev_ = nullptr;
+};
+
+HRESULT WINAPI Hle_Device_CreatePipelineStateX(IUnknown* real_dev,
+                                               const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
+                                               uint64_t a2, uint64_t a3,
+                                               REFIID riid, void** ppv) {
+    (void)a2;
+    (void)a3;
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    auto* dev = static_cast<ID3D12Device*>(real_dev);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC clean{};
+    uint32_t magic[4]{};
+    if (desc) {
+        clean = *desc;
+        if (ComProxy* rpx = AsComProxy(reinterpret_cast<uintptr_t>(clean.pRootSignature))) {
+            clean.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(rpx->real);
+        }
+        if (clean.CS.pShaderBytecode && clean.CS.BytecodeLength >= 4) {
+            (void)SafeReadMem(reinterpret_cast<uint64_t>(clean.CS.pShaderBytecode), magic,
+                              std::min<size_t>(sizeof(magic), clean.CS.BytecodeLength));
+        }
+    }
+    HRESULT hr = dev->CreateComputePipelineState(&clean, riid, ppv);
+    if (FAILED(hr)) {
+        *ppv = static_cast<ID3D12PipelineState*>(new HleDummyPipelineState(real_dev));
+        OBS_WARN("d3d12_xs",
+                 "CreatePipelineStateX(rs=%p len=0x%llx magic=[%08x %08x %08x %08x]) -> real hr=0x%08lx, returning dummy PSO %p",
+                 static_cast<void*>(clean.pRootSignature),
+                 static_cast<unsigned long long>(clean.CS.BytecodeLength),
+                 magic[0], magic[1], magic[2], magic[3],
+                 static_cast<unsigned long>(hr), *ppv);
+        hr = S_OK;
+    } else {
+        OBS_INFO("d3d12_xs",
+                 "CreatePipelineStateX(rs=%p len=0x%llx magic=[%08x %08x]) -> S_OK pso=%p",
+                 static_cast<void*>(clean.pRootSignature),
+                 static_cast<unsigned long long>(clean.CS.BytecodeLength),
+                 magic[0], magic[1], *ppv);
+    }
+    InvokeGuestTlsSyncHook();
+    return hr;
+}
+
+HRESULT WINAPI Hle_Device_CreateCommandQueueX(IUnknown* real_dev, const D3D12_COMMAND_QUEUE_DESC* desc,
+                                              REFIID riid, void** ppv) {
+    auto* dev = static_cast<ID3D12Device*>(real_dev);
+    D3D12_COMMAND_QUEUE_DESC clean_desc{};
+    if (desc) {
+        clean_desc = *desc;
+        if (clean_desc.NodeMask == 0) clean_desc.NodeMask = 1;
+        // Map any Xbox-specific queue types/flags safely if outside desktop enum range
+        if (clean_desc.Type > D3D12_COMMAND_LIST_TYPE_COPY && clean_desc.Type != D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE) {
+            clean_desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        }
+        clean_desc.Flags &= D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
+    }
+    const HRESULT hr = dev->CreateCommandQueue(&clean_desc, riid, ppv);
+    InvokeGuestTlsSyncHook();
+    OBS_INFO("d3d12_xs", "CreateCommandQueueX(type=%d pri=%d flags=0x%x node=0x%x) -> hr=0x%08lx ppv=%p",
+             static_cast<int>(clean_desc.Type), static_cast<int>(clean_desc.Priority),
+             static_cast<unsigned>(clean_desc.Flags), static_cast<unsigned>(clean_desc.NodeMask),
+             static_cast<unsigned long>(hr), ppv ? *ppv : nullptr);
+    return hr;
+}
+
+HRESULT WINAPI Hle_Device_CreateCommandQueue(IUnknown* real_dev, const D3D12_COMMAND_QUEUE_DESC* desc,
+                                             REFIID riid, void** ppv) {
+    const HRESULT hr = static_cast<ID3D12Device*>(real_dev)->CreateCommandQueue(desc, riid, ppv);
+    InvokeGuestTlsSyncHook();
+    return hr;
+}
+
+HRESULT WINAPI Hle_Device_CreateFence(IUnknown* real_dev, UINT64 initial_value,
+                                      D3D12_FENCE_FLAGS flags, REFIID riid, void** ppv) {
+    const HRESULT hr = static_cast<ID3D12Device*>(real_dev)->CreateFence(initial_value, flags, riid, ppv);
+    InvokeGuestTlsSyncHook();
+    return hr;
+}
+
+static bool SafeReadMem(uint64_t addr, void* out, size_t n) {
+    if (addr < 0x10000ull) return false;
+    __try {
+        std::memcpy(out, reinterpret_cast<const void*>(addr), n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+uint64_t SanitizeComResourceArg(uint64_t ptr, const char* tag) {
+    if (ptr == 0) return 0;
+    if (ComProxy* px = AsComProxy(ptr)) {
+        return reinterpret_cast<uintptr_t>(px->real);
+    }
+    if (ptr < 0x10000ull || (ptr & 7u) != 0) {
+        OBS_WARN("d3d12_xs", "%s: non-aligned/low pResource=0x%llx -> clamping to nullptr",
+                 tag, static_cast<unsigned long long>(ptr));
+        return 0;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (::VirtualQuery(reinterpret_cast<const void*>(ptr), &mbi, sizeof(mbi)) == 0 ||
+        mbi.State != MEM_COMMIT || mbi.Type == MEM_IMAGE ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        OBS_WARN("d3d12_xs", "%s: invalid/image pResource=0x%llx (type=0x%lx prot=0x%lx) -> clamping to nullptr",
+                 tag, static_cast<unsigned long long>(ptr),
+                 static_cast<unsigned long>(mbi.Type), static_cast<unsigned long>(mbi.Protect));
+        return 0;
+    }
+    uint64_t vtbl = 0;
+    uint64_t fn0 = 0;
+    if (!SafeReadMem(ptr, &vtbl, sizeof(vtbl)) || vtbl < 0x10000ull ||
+        !SafeReadMem(vtbl, &fn0, sizeof(fn0)) || fn0 < 0x10000ull) {
+        OBS_WARN("d3d12_xs", "%s: non-COM pResource=0x%llx (vtbl=0x%llx) -> clamping to nullptr",
+                 tag, static_cast<unsigned long long>(ptr), static_cast<unsigned long long>(vtbl));
+        return 0;
+    }
+    return ptr;
+}
+
+void* __stdcall PrepareComSlotCall(uint32_t slot, uint64_t* io_args) {
+    InvokeGuestTlsSyncHook();
+    const uint64_t a0 = io_args[0];
+    const uint64_t a1 = io_args[1];
+    const uint64_t a2 = io_args[2];
+    const uint64_t a3 = io_args[3];
+
+    ComProxy* px = AsComProxy(a0);
+    bool sret_swapped = false;
+    if (!px) {
+        px = AsComProxy(a1);
+        if (px) {
+            sret_swapped = true;
+            io_args[0] = reinterpret_cast<uintptr_t>(px->real);
+            io_args[1] = a0; // hidden RetVal* for MSVC ABI
+        }
+    } else {
+        io_args[0] = reinterpret_cast<uintptr_t>(px->real);
+    }
+
+    if (!px) {
+        OBS_ERROR("d3d12_xs", "ComProxy::Slot[%u] called with non-proxy rcx=0x%llx rdx=0x%llx",
+                  slot, static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1));
+        return reinterpret_cast<void*>(&ComProxyNoopStub);
+    }
+
+    const bool is_noisy =
+        (std::strcmp(px->iface, "ID3D12Device") == 0 && (slot == 9 || slot == 15 || slot == 62 || slot == 73)) ||
+        (std::strcmp(px->iface, "ID3D12GraphicsCommandList") == 0 && (slot == 9 || slot == 131 || slot == 132));
+    if (!is_noisy) {
+        OBS_INFO("d3d12_xs", "%s::Slot[%u]%s(a0=0x%llx, a1=0x%llx, a2=0x%llx, a3=0x%llx, a4=0x%llx, ret=0x%llx)",
+                 px->iface, slot, sret_swapped ? "[sret-swap]" : "",
+                 static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1),
+                 static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
+                 static_cast<unsigned long long>(io_args[4]),
+                 static_cast<unsigned long long>(io_args[-1]));
+    }
+    if (std::strcmp(px->iface, "ID3D12Device") == 0 && slot >= px->max_slots &&
+        slot != 48 && slot != 62 && slot != 70 && slot != 73 && slot != 78 && slot != 79 && slot != 80 && !sret_swapped) {
+        uint64_t q1[8]{}, q4[4]{};
+        if (SafeReadMem(a1, q1, sizeof(q1))) {
+            OBS_INFO("d3d12_xs", "  Slot[%u] *a1=[0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx]",
+                     slot,
+                     static_cast<unsigned long long>(q1[0]), static_cast<unsigned long long>(q1[1]),
+                     static_cast<unsigned long long>(q1[2]), static_cast<unsigned long long>(q1[3]),
+                     static_cast<unsigned long long>(q1[4]), static_cast<unsigned long long>(q1[5]),
+                     static_cast<unsigned long long>(q1[6]), static_cast<unsigned long long>(q1[7]));
+        }
+        if (SafeReadMem(io_args[4], q4, sizeof(q4))) {
+            OBS_INFO("d3d12_xs", "  Slot[%u] *a4=[0x%llx 0x%llx 0x%llx 0x%llx] a5=0x%llx",
+                     slot,
+                     static_cast<unsigned long long>(q4[0]), static_cast<unsigned long long>(q4[1]),
+                     static_cast<unsigned long long>(q4[2]), static_cast<unsigned long long>(q4[3]),
+                     static_cast<unsigned long long>(io_args[5]));
+        }
+    }
+
+    // Xbox d3d12_xs.h ID3D12Device extensions & wrappers
+    if (std::strcmp(px->iface, "ID3D12Device") == 0) {
+        if (slot == 0) return reinterpret_cast<void*>(&Hle_Device_QueryInterface);
+        if (slot == 8) return reinterpret_cast<void*>(&Hle_Device_CreateCommandQueue);
+        if (slot == 14) return reinterpret_cast<void*>(&Hle_Device_CreateDescriptorHeap);
+        if (slot == 17) io_args[2] = TranslateGuestCpuHandle(io_args[2]);
+        if (slot == 18 || slot == 20 || slot == 21) {
+            io_args[1] = SanitizeComResourceArg(io_args[1], (slot == 18) ? "CreateSRV" : (slot == 20) ? "CreateRTV" : "CreateDSV");
+            io_args[3] = TranslateGuestCpuHandle(io_args[3]);
+        }
+        if (slot == 19) {
+            io_args[1] = SanitizeComResourceArg(io_args[1], "CreateUAV.res");
+            io_args[2] = SanitizeComResourceArg(io_args[2], "CreateUAV.cnt");
+            io_args[4] = TranslateGuestCpuHandle(io_args[4]);
+        }
+        if (slot == 22) io_args[2] = TranslateGuestCpuHandle(io_args[2]);
+        if (slot == 23) return reinterpret_cast<void*>(&Hle_Device_CopyDescriptors);
+        if (slot == 24) {
+            io_args[2] = TranslateGuestCpuHandle(io_args[2]);
+            io_args[3] = TranslateGuestCpuHandle(io_args[3]);
+        }
+        if (slot == 25 && sret_swapped) return reinterpret_cast<void*>(&Hle_Device_GetResourceAllocationInfo);
+        if (slot == 36) return reinterpret_cast<void*>(&Hle_Device_CreateFence);
+        if (slot == 43 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Device_GetAdapterLuid);
+        if (slot == 48 && !sret_swapped) {
+            GUID g2{};
+            if (SafeReadMem(a2, &g2, sizeof(g2)) && ::IsEqualGUID(g2, __uuidof(ID3D12CommandQueue))) {
+                return reinterpret_cast<void*>(&Hle_Device_CreateCommandQueueX);
+            }
+        }
+        if (slot == 62 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Device_CreatePipelineStateX);
+        if (slot == 70 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Device_CreateShaderResourceViewX);
+        if (slot == 73 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Device_CreateCommandListX);
+        if (slot == 78) return reinterpret_cast<void*>(&Hle_Device_SetFrameIntervalX);
+        if (slot == 79) return reinterpret_cast<void*>(&Hle_Device_ScheduleFrameEventX);
+        if (slot == 80) return reinterpret_cast<void*>(&Hle_Device_WaitFrameEventX);
+    } else if (std::strcmp(px->iface, "ID3D12DescriptorHeap") == 0) {
+        if (slot == 9 && !sret_swapped) return reinterpret_cast<void*>(&Hle_DescHeap_GetCpuStart);
+        if (slot == 10 && !sret_swapped) return reinterpret_cast<void*>(&Hle_DescHeap_GetGpuStart);
+    } else if (std::strcmp(px->iface, "ID3D12GraphicsCommandList") == 0) {
+        if (slot == 28) return reinterpret_cast<void*>(&Hle_CmdList_SetDescriptorHeaps);
+        if (slot == 46) return reinterpret_cast<void*>(&Hle_CmdList_OMSetRenderTargets);
+        if (slot == 47 || slot == 48) io_args[1] = TranslateGuestCpuHandle(io_args[1]);
+        if (slot == 49 || slot == 50) io_args[2] = TranslateGuestCpuHandle(io_args[2]);
+    }
+
+    if (slot >= px->max_slots || !px->real_vtbl || !px->real_vtbl[slot]) {
+        OBS_WARN("d3d12_xs", "%s::Slot[%u] out of range (max=%u) -> S_OK noop",
+                 px->iface, slot, px->max_slots);
+        return reinterpret_cast<void*>(&ComProxyNoopStub);
+    }
+    return px->real_vtbl[slot];
+}
+
+void** GetDeviceProxyVtbl() {
+    static bool built = false;
+    if (built) return g_device_proxy_vtbl;
+    built = true;
+    constexpr size_t kStubSize = 80;
+    auto* mem = static_cast<uint8_t*>(::VirtualAlloc(
+        nullptr, kMaxDeviceProxySlots * kStubSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!mem) return nullptr;
+    const uint64_t prep_fn = reinterpret_cast<uintptr_t>(&PrepareComSlotCall);
+    for (uint32_t i = 0; i < kMaxDeviceProxySlots; ++i) {
+        uint8_t* p = mem + i * kStubSize;
+        size_t o = 0;
+        const uint8_t hdr[] = {
+            0x48, 0x89, 0x4C, 0x24, 0x08,       // mov [rsp+8], rcx
+            0x48, 0x89, 0x54, 0x24, 0x10,       // mov [rsp+10h], rdx
+            0x4C, 0x89, 0x44, 0x24, 0x18,       // mov [rsp+18h], r8
+            0x4C, 0x89, 0x4C, 0x24, 0x20,       // mov [rsp+20h], r9
+            0x48, 0x8D, 0x54, 0x24, 0x08,       // lea rdx, [rsp+8]
+            0xB9                                // mov ecx, imm32
+        };
+        std::memcpy(p + o, hdr, sizeof(hdr)); o += sizeof(hdr);
+        std::memcpy(p + o, &i, 4); o += 4;
+        const uint8_t mid[] = {
+            0x48, 0x83, 0xEC, 0x28,             // sub rsp, 28h
+            0x48, 0xB8                          // mov rax, imm64
+        };
+        std::memcpy(p + o, mid, sizeof(mid)); o += sizeof(mid);
+        std::memcpy(p + o, &prep_fn, 8); o += 8;
+        const uint8_t tail[] = {
+            0xFF, 0xD0,                         // call rax
+            0x48, 0x83, 0xC4, 0x28,             // add rsp, 28h
+            0x48, 0x8B, 0x4C, 0x24, 0x08,       // mov rcx, [rsp+8]
+            0x48, 0x8B, 0x54, 0x24, 0x10,       // mov rdx, [rsp+10h]
+            0x4C, 0x8B, 0x44, 0x24, 0x18,       // mov r8,  [rsp+18h]
+            0x4C, 0x8B, 0x4C, 0x24, 0x20,       // mov r9,  [rsp+20h]
+            0xFF, 0xE0                          // jmp rax
+        };
+        std::memcpy(p + o, tail, sizeof(tail)); o += sizeof(tail);
+        g_device_proxy_vtbl[i] = p;
+    }
+    return g_device_proxy_vtbl;
+}
+
+void* WrapComProxy(void* raw_obj, const char* iface_name, uint32_t max_slots) {
+    if (!raw_obj) return nullptr;
+    void** vtbl = GetDeviceProxyVtbl();
+    if (!vtbl) return raw_obj;
+    auto* px = new ComProxy{vtbl, static_cast<IUnknown*>(raw_obj), *reinterpret_cast<void***>(raw_obj),
+                            max_slots, iface_name};
+    std::lock_guard<std::mutex> lk(g_proxy_set_mu);
+    g_proxy_set.insert(reinterpret_cast<uintptr_t>(px));
+    return px;
+}
+
 HRESULT WINAPI Hle_D3D12XboxCreateDevice(IUnknown* adapter, const void* params,
                                          REFIID riid, void** ppv) {
     (void)adapter;
-    (void)params;
+    uint32_t pw[12]{};
+    if (params) (void)SafeReadMem(reinterpret_cast<uint64_t>(params), pw, sizeof(pw));
+    OBS_INFO("d3d12_xs",
+             "D3D12XboxCreateDevice enter(adapter=%p params=%p [%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x] riid={%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} ppv=%p)",
+             static_cast<void*>(adapter), params,
+             pw[0], pw[1], pw[2], pw[3], pw[4], pw[5], pw[6], pw[7], pw[8], pw[9],
+             static_cast<unsigned long>(riid.Data1), riid.Data2, riid.Data3,
+             riid.Data4[0], riid.Data4[1], riid.Data4[2], riid.Data4[3],
+             riid.Data4[4], riid.Data4[5], riid.Data4[6], riid.Data4[7],
+             static_cast<void*>(ppv));
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
     auto& s = GetState();
     std::lock_guard<std::mutex> lk(s.mu);
-    if (!s.InitLocked() || !s.device) return E_FAIL;
-    const HRESULT hr = s.device->QueryInterface(riid, ppv);
-    OBS_INFO("d3d12_xs", "D3D12XboxCreateDevice -> hr=0x%08lx (%s)",
-             static_cast<unsigned long>(hr), s.stats.gpu_name);
+    if (!s.InitLocked() || !s.device) {
+        OBS_ERROR("d3d12_xs", "D3D12XboxCreateDevice: InitLocked failed!");
+        return E_FAIL;
+    }
+    void* raw = nullptr;
+    const HRESULT hr = s.device->QueryInterface(riid, &raw);
+    InvokeGuestTlsSyncHook();
+    if (SUCCEEDED(hr) && raw) {
+        *ppv = WrapComProxy(raw, "ID3D12Device", 44);
+    }
+    OBS_INFO("d3d12_xs", "D3D12XboxCreateDevice -> hr=0x%08lx raw=%p proxy=%p (%s)",
+             static_cast<unsigned long>(hr), raw, *ppv, s.stats.gpu_name);
     return hr;
 }
 
@@ -1902,6 +2668,104 @@ HRESULT WINAPI Hle_D3D12ConfigureVirtualMemoryX(const void* desc) {
     OBS_INFO("d3d12_xs", "D3D12ConfigureVirtualMemoryX(desc=%p d0=0x%llx d1=0x%llx) -> S_OK",
              desc, static_cast<unsigned long long>(d0), static_cast<unsigned long long>(d1));
     return S_OK;
+}
+
+using PfnSerializeRootSig = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION,
+                                          ID3DBlob**, ID3DBlob**);
+using PfnSerializeVersionedRootSig = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*,
+                                                   ID3DBlob**, ID3DBlob**);
+PfnSerializeRootSig g_real_serialize_rs = nullptr;
+PfnSerializeVersionedRootSig g_real_serialize_vrs = nullptr;
+
+D3D12_ROOT_SIGNATURE_FLAGS SanitizeRootSigFlags(D3D12_ROOT_SIGNATURE_FLAGS f) {
+    // Keep standard desktop D3D12_ROOT_SIGNATURE_FLAGS bits (bits 0..11: 0xFFF).
+    return static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(static_cast<UINT>(f) & 0xFFFu);
+}
+
+HRESULT WINAPI Hle_D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC* desc,
+                                               D3D_ROOT_SIGNATURE_VERSION ver,
+                                               ID3DBlob** ppBlob,
+                                               ID3DBlob** ppErrorBlob) {
+    if (!g_real_serialize_rs) return E_NOTIMPL;
+    ID3DBlob* local_err = nullptr;
+    HRESULT hr = g_real_serialize_rs(desc, ver, ppBlob, ppErrorBlob ? ppErrorBlob : &local_err);
+    if (FAILED(hr) && desc) {
+        ID3DBlob* eb = ppErrorBlob ? *ppErrorBlob : local_err;
+        OBS_WARN("d3d12_xs", "D3D12SerializeRootSignature failed hr=0x%08lx ver=%d flags=0x%x msg=%s",
+                 static_cast<unsigned long>(hr), static_cast<int>(ver),
+                 static_cast<unsigned>(desc->Flags),
+                 (eb && eb->GetBufferPointer()) ? static_cast<const char*>(eb->GetBufferPointer()) : "<none>");
+        if (eb && ppErrorBlob && *ppErrorBlob) {
+            (*ppErrorBlob)->Release();
+            *ppErrorBlob = nullptr;
+        }
+        D3D12_ROOT_SIGNATURE_DESC clean = *desc;
+        clean.Flags = SanitizeRootSigFlags(clean.Flags);
+        hr = g_real_serialize_rs(&clean, ver, ppBlob, ppErrorBlob);
+    }
+    if (local_err) local_err->Release();
+    return hr;
+}
+
+HRESULT WINAPI Hle_D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
+                                                        ID3DBlob** ppBlob,
+                                                        ID3DBlob** ppErrorBlob) {
+    if (!g_real_serialize_vrs) return E_NOTIMPL;
+    ID3DBlob* local_err = nullptr;
+    HRESULT hr = g_real_serialize_vrs(desc, ppBlob, &local_err);
+    if (FAILED(hr)) {
+        const char* err_txt = (local_err && local_err->GetBufferPointer())
+                                  ? static_cast<const char*>(local_err->GetBufferPointer())
+                                  : "<none>";
+        const int ver = desc ? static_cast<int>(desc->Version) : -1;
+        const unsigned flags = desc ? static_cast<unsigned>(desc->Desc_1_1.Flags) : 0u;
+        const UINT nparam = desc ? desc->Desc_1_1.NumParameters : 0u;
+        const UINT nsamp = desc ? desc->Desc_1_1.NumStaticSamplers : 0u;
+        OBS_WARN("d3d12_xs",
+                 "D3D12SerializeVersionedRootSignature raw hr=0x%08lx ver=%d params=%u samp=%u flags=0x%x msg=%s",
+                 static_cast<unsigned long>(hr), ver, nparam, nsamp, flags, err_txt);
+        if (local_err) {
+            local_err->Release();
+            local_err = nullptr;
+        }
+        if (desc) {
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC clean = *desc;
+            clean.Desc_1_1.Flags = SanitizeRootSigFlags(clean.Desc_1_1.Flags);
+            if (static_cast<int>(clean.Version) > 2) {
+                clean.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            }
+            std::vector<D3D12_ROOT_PARAMETER1> clean_params;
+            if (clean.Version == D3D_ROOT_SIGNATURE_VERSION_1_1 &&
+                clean.Desc_1_1.pParameters && clean.Desc_1_1.NumParameters > 0) {
+                clean_params.assign(clean.Desc_1_1.pParameters,
+                                    clean.Desc_1_1.pParameters + clean.Desc_1_1.NumParameters);
+                for (auto& p : clean_params) {
+                    if (static_cast<int>(p.ShaderVisibility) > 7) {
+                        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                    }
+                    if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                        // Also sanitize descriptor ranges if needed
+                        for (UINT r = 0; r < p.DescriptorTable.NumDescriptorRanges; ++r) {
+                            auto* ranges = const_cast<D3D12_DESCRIPTOR_RANGE1*>(p.DescriptorTable.pDescriptorRanges);
+                            if (ranges) {
+                                ranges[r].Flags = static_cast<D3D12_DESCRIPTOR_RANGE_FLAGS>(
+                                    static_cast<UINT>(ranges[r].Flags) & 0x1000Fu);
+                            }
+                        }
+                    }
+                }
+                clean.Desc_1_1.pParameters = clean_params.data();
+            }
+            hr = g_real_serialize_vrs(&clean, ppBlob, ppErrorBlob);
+            OBS_INFO("d3d12_xs", "D3D12SerializeVersionedRootSignature retry -> hr=0x%08lx",
+                     static_cast<unsigned long>(hr));
+        } else if (ppErrorBlob) {
+            *ppErrorBlob = local_err;
+            local_err = nullptr;
+        }
+    }
+    if (local_err) local_err->Release();
+    return hr;
 }
 
 } // namespace
@@ -1927,14 +2791,25 @@ void RegisterD3D12XsShims() {
     RegisterHleExport("d3d12_xs.dll", "D3D12XsCheckRayTracingSupport", reinterpret_cast<void*>(&Hle_D3D12XsCheckRayTracingSupport));
 
     if (HMODULE hd12 = ::LoadLibraryW(L"d3d12.dll")) {
-        for (const char* fn : {"D3D12SerializeRootSignature",
-                               "D3D12SerializeVersionedRootSignature",
-                               "D3D12CreateRootSignatureDeserializer",
+        g_real_serialize_rs = reinterpret_cast<PfnSerializeRootSig>(
+            ::GetProcAddress(hd12, "D3D12SerializeRootSignature"));
+        g_real_serialize_vrs = reinterpret_cast<PfnSerializeVersionedRootSig>(
+            ::GetProcAddress(hd12, "D3D12SerializeVersionedRootSignature"));
+        RegisterHleExport("d3d12_xs.dll", "D3D12SerializeRootSignature",
+                          reinterpret_cast<void*>(&Hle_D3D12SerializeRootSignature));
+        RegisterHleExport("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature",
+                          reinterpret_cast<void*>(&Hle_D3D12SerializeVersionedRootSignature));
+        for (const char* fn : {"D3D12CreateRootSignatureDeserializer",
                                "D3D12GetInterface"}) {
             if (FARPROC p = ::GetProcAddress(hd12, fn)) {
                 RegisterHleExport("d3d12_xs.dll", fn, reinterpret_cast<void*>(p));
             }
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(GetState().mu);
+        GetState().InitLocked();
     }
 }
 

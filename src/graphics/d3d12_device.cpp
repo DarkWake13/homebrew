@@ -55,11 +55,13 @@ DeviceInfo CreateBestDevice(bool enable_debug_layer, bool prefer_warp) {
         }
     }
 
+    OBS_INFO("d3d12", "CreateBestDevice: calling CreateDXGIFactory2...");
     ComPtr<IDXGIFactory6> factory;
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) {
         info.error = "CreateDXGIFactory2 failed";
         return info;
     }
+    OBS_INFO("d3d12", "CreateBestDevice: CreateDXGIFactory2 OK");
 
     const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0,
@@ -82,8 +84,10 @@ DeviceInfo CreateBestDevice(bool enable_debug_layer, bool prefer_warp) {
             if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
                 continue;  // skip WARP here; it's the explicit fallback below
             }
+            OBS_INFO("d3d12", "CreateBestDevice: trying adapter %u fl=0x%x", i, static_cast<unsigned>(levels[0]));
             for (D3D_FEATURE_LEVEL fl : levels) {
                 if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), fl, IID_PPV_ARGS(&device)))) {
+                    OBS_INFO("d3d12", "CreateBestDevice: D3D12CreateDevice OK fl=0x%x", static_cast<unsigned>(fl));
                     info.feature_level = static_cast<uint32_t>(fl);
                     chosen = adapter;
                     break;

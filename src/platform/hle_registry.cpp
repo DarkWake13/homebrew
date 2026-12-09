@@ -26,6 +26,18 @@ RuntimeConfig g_cfg;
 
 GuestExportResolverFn g_guest_export_fn = nullptr;
 void* g_guest_export_ctx = nullptr;
+GuestModuleResolverFn g_guest_mod_fn = nullptr;
+void* g_guest_mod_ctx = nullptr;
+GuestAddrLookupFn g_guest_addr_fn = nullptr;
+void* g_guest_addr_ctx = nullptr;
+GuestThreadInitFn g_guest_thread_init_fn = nullptr;
+void* g_guest_thread_init_ctx = nullptr;
+GuestThreadInitFn g_guest_tls_sync_fn = nullptr;
+void* g_guest_tls_sync_ctx = nullptr;
+#ifdef _WIN32
+GuestCrashFilterFn g_guest_crash_fn = nullptr;
+void* g_guest_crash_ctx = nullptr;
+#endif
 
 std::atomic<bool>     g_runtime_active{false};
 std::atomic<uint32_t> g_guest_tid{0};
@@ -136,6 +148,12 @@ void ShutdownRuntimeShims() {
         std::lock_guard<std::mutex> lk(g_reg_mu);
         g_guest_export_fn = nullptr;
         g_guest_export_ctx = nullptr;
+        g_guest_mod_fn = nullptr;
+        g_guest_mod_ctx = nullptr;
+        g_guest_addr_fn = nullptr;
+        g_guest_addr_ctx = nullptr;
+        g_guest_thread_init_fn = nullptr;
+        g_guest_thread_init_ctx = nullptr;
     }
 }
 
@@ -237,6 +255,86 @@ void* ResolveGuestExport(std::string_view module, std::string_view name, uint16_
     }
     return fn ? fn(ctx, module, name, ordinal) : nullptr;
 }
+
+void SetGuestModuleResolver(GuestModuleResolverFn fn, void* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    g_guest_mod_fn = fn;
+    g_guest_mod_ctx = ctx;
+}
+
+void* ResolveGuestModuleBase(std::string_view module) {
+    GuestModuleResolverFn fn = nullptr;
+    void* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mu);
+        fn = g_guest_mod_fn;
+        ctx = g_guest_mod_ctx;
+    }
+    return fn ? fn(ctx, module) : nullptr;
+}
+
+void SetGuestAddrLookup(GuestAddrLookupFn fn, void* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    g_guest_addr_fn = fn;
+    g_guest_addr_ctx = ctx;
+}
+
+void* ResolveGuestModuleBaseByAddress(const void* addr, std::string* out_name) {
+    GuestAddrLookupFn fn = nullptr;
+    void* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mu);
+        fn = g_guest_addr_fn;
+        ctx = g_guest_addr_ctx;
+    }
+    return fn ? fn(ctx, addr, out_name) : nullptr;
+}
+
+void SetGuestThreadInitHook(GuestThreadInitFn fn, void* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    g_guest_thread_init_fn = fn;
+    g_guest_thread_init_ctx = ctx;
+}
+
+void InvokeGuestThreadInitHook() {
+    GuestThreadInitFn fn = nullptr;
+    void* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mu);
+        fn = g_guest_thread_init_fn;
+        ctx = g_guest_thread_init_ctx;
+    }
+    if (fn) fn(ctx);
+}
+
+void SetGuestTlsSyncHook(GuestThreadInitFn fn, void* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    g_guest_tls_sync_fn = fn;
+    g_guest_tls_sync_ctx = ctx;
+}
+
+void InvokeGuestTlsSyncHook() {
+    if (g_guest_tls_sync_fn) g_guest_tls_sync_fn(g_guest_tls_sync_ctx);
+}
+
+#ifdef _WIN32
+void SetGuestCrashFilter(GuestCrashFilterFn fn, void* ctx) {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    g_guest_crash_fn = fn;
+    g_guest_crash_ctx = ctx;
+}
+
+long InvokeGuestCrashFilter(void* exception_pointers) {
+    GuestCrashFilterFn fn = nullptr;
+    void* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mu);
+        fn = g_guest_crash_fn;
+        ctx = g_guest_crash_ctx;
+    }
+    return fn ? fn(exception_pointers, ctx) : EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 
 void BeginGuestThread(uint32_t os_thread_id) {
     g_guest_exited.store(false, std::memory_order_release);

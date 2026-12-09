@@ -138,7 +138,10 @@ void Emit(Severity sev, std::string_view category, std::string_view message) {
     e.message.assign(message);
 
     std::lock_guard<std::mutex> lk(g_mu);
-    if (g_sink.is_open()) g_sink << EntryToJson(e) << '\n';
+    if (g_sink.is_open()) {
+        g_sink << EntryToJson(e) << '\n';
+        g_sink.flush();
+    }
     PushRingLocked(std::move(e));
 }
 

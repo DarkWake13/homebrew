@@ -13,6 +13,7 @@
 #endif
 #include <windows.h>
 #include <unknwn.h>
+#include <d3d12.h>
 
 #include "platform/hle_registry.h"
 #include "observability/trace.h"
@@ -501,10 +502,9 @@ struct XbsxDsFile : public IUnknown {
     std::atomic<ULONG> refs{1};
     vfs::Handle        h = vfs::kInvalid;
     uint64_t           size = 0;
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == __uuidof(IUnknown)) { *ppv = this; AddRef(); return S_OK; }
-        *ppv = nullptr; return E_NOINTERFACE;
+        *ppv = this; AddRef(); return S_OK;
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -512,14 +512,20 @@ struct XbsxDsFile : public IUnknown {
         if (r == 0) { if (h != vfs::kInvalid) vfs::Close(h); delete this; }
         return r;
     }
+    virtual void STDMETHODCALLTYPE Close() {
+        if (h != vfs::kInvalid) { vfs::Close(h); h = vfs::kInvalid; }
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetFileInformation(void* info) {
+        if (info) std::memset(info, 0, 64);
+        return S_OK;
+    }
 };
 
-struct XbsxDsFactory : public IUnknown {
+struct XbsxDsStatusArray : public IUnknown {
     std::atomic<ULONG> refs{1};
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == __uuidof(IUnknown)) { *ppv = this; AddRef(); return S_OK; }
-        *ppv = nullptr; return E_NOINTERFACE;
+        *ppv = this; AddRef(); return S_OK;
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -527,17 +533,147 @@ struct XbsxDsFactory : public IUnknown {
         if (r == 0) delete this;
         return r;
     }
+    virtual BOOL STDMETHODCALLTYPE IsComplete(uint32_t index) {
+        (void)index;
+        return TRUE;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetHResult(uint32_t index) {
+        (void)index;
+        return S_OK;
+    }
+};
+
+struct XbsxDsQueue : public IUnknown {
+    std::atomic<ULONG> refs{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = this; AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = --refs;
+        if (r == 0) delete this;
+        return r;
+    }
+    virtual void STDMETHODCALLTYPE EnqueueRequest(const void* req) {
+        static std::atomic<uint32_t> cnt{0};
+        if (cnt.fetch_add(1) < 10) {
+            OBS_INFO("vfs", "IDStorageQueue::EnqueueRequest(req=%p)", req);
+        }
+    }
+    virtual void STDMETHODCALLTYPE EnqueueStatus(void* status, uint32_t index) {
+        (void)status; (void)index;
+        static std::atomic<uint32_t> cnt{0};
+        if (cnt.fetch_add(1) < 10) {
+            OBS_INFO("vfs", "IDStorageQueue::EnqueueStatus(idx=%u)", index);
+        }
+    }
+    virtual void STDMETHODCALLTYPE EnqueueSignal(ID3D12Fence* fence, uint64_t val) {
+        if (fence) fence->Signal(val);
+    }
+    virtual void STDMETHODCALLTYPE EnqueueSetEvent(HANDLE ev) {
+        if (ev) ::SetEvent(ev);
+    }
+    virtual void STDMETHODCALLTYPE Submit() {
+        static std::atomic<uint32_t> cnt{0};
+        if (cnt.fetch_add(1) < 10) {
+            OBS_INFO("vfs", "IDStorageQueue::Submit()");
+        }
+    }
+    virtual void STDMETHODCALLTYPE CancelRequestsWithTag(uint64_t, uint64_t) {}
+    virtual void STDMETHODCALLTYPE Close() {}
+    virtual void STDMETHODCALLTYPE RetrieveErrorRecord(void* out) {
+        if (out) std::memset(out, 0, 64);
+    }
+    virtual void STDMETHODCALLTYPE Query(void* info) {
+        if (info) std::memset(info, 0, 32);
+    }
+};
+
+struct XbsxDsFactory : public IUnknown {
+    std::atomic<ULONG> refs{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = this; AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = --refs;
+        if (r == 0) delete this;
+        return r;
+    }
+    virtual HRESULT STDMETHODCALLTYPE CreateQueue(const void*, REFIID, void** ppv) {
+        if (!ppv) return E_POINTER;
+        *ppv = new XbsxDsQueue{};
+        OBS_INFO("vfs", "IDStorageFactory::CreateQueue -> S_OK");
+        return S_OK;
+    }
     virtual HRESULT STDMETHODCALLTYPE OpenFile(const wchar_t* path, REFIID, void** ppv) {
         if (!path || !ppv) return E_INVALIDARG;
         const int n = ::WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
         std::string u8(static_cast<size_t>(n > 1 ? n - 1 : 0), '\0');
         if (n > 1) ::WideCharToMultiByte(CP_UTF8, 0, path, -1, u8.data(), n, nullptr, nullptr);
         const vfs::Handle h = vfs::Open(u8, vfs::OpenMode::Read);
-        if (h == vfs::kInvalid) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        if (h == vfs::kInvalid) {
+            OBS_WARN("vfs", "IDStorageFactory::OpenFile('%s') failed", u8.c_str());
+            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        }
         auto* f = new XbsxDsFile{};
         f->h = h;
         f->size = vfs::Size(h);
         *ppv = f;
+        OBS_INFO("vfs", "IDStorageFactory::OpenFile('%s', size=%llu) -> S_OK",
+                 u8.c_str(), static_cast<unsigned long long>(f->size));
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE CreateStatusArray(uint32_t, const char*, REFIID, void** ppv) {
+        if (!ppv) return E_POINTER;
+        *ppv = new XbsxDsStatusArray{};
+        OBS_INFO("vfs", "IDStorageFactory::CreateStatusArray -> S_OK");
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE SetDebugFlags(uint32_t f) {
+        OBS_INFO("vfs", "IDStorageFactory::SetDebugFlags(0x%x) -> S_OK", f);
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE Slot07(uint64_t a0, uint64_t a1, uint64_t a2) {
+        (void)a1; (void)a2;
+        OBS_INFO("vfs", "IDStorageFactory::Slot07(0x%llx) -> S_OK", static_cast<unsigned long long>(a0));
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE SetStagingBufferSize(uint32_t sz) {
+        OBS_INFO("vfs", "IDStorageFactory::SetStagingBufferSize(0x%x) -> S_OK", sz);
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE Slot09(uint64_t a0, uint64_t a1, uint64_t a2) {
+        (void)a1; (void)a2;
+        OBS_INFO("vfs", "IDStorageFactory::Slot09(0x%llx) -> S_OK", static_cast<unsigned long long>(a0));
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE Slot10(uint64_t a0, uint64_t a1, uint64_t a2) {
+        uint64_t q0[4]{};
+        if (a0 >= 0x10000ull) {
+            __try { std::memcpy(q0, reinterpret_cast<const void*>(a0), sizeof(q0)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        GUID g1{};
+        if (a1 >= 0x10000ull) {
+            __try { std::memcpy(&g1, reinterpret_cast<const void*>(a1), sizeof(g1)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        OBS_INFO("vfs",
+                 "IDStorageFactory::Slot10(a0=0x%llx [*a0=%llx %llx %llx %llx] a1=0x%llx g={%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} a2=0x%llx) -> S_OK",
+                 static_cast<unsigned long long>(a0),
+                 static_cast<unsigned long long>(q0[0]), static_cast<unsigned long long>(q0[1]),
+                 static_cast<unsigned long long>(q0[2]), static_cast<unsigned long long>(q0[3]),
+                 static_cast<unsigned long long>(a1),
+                 static_cast<unsigned long>(g1.Data1), g1.Data2, g1.Data3,
+                 g1.Data4[0], g1.Data4[1], g1.Data4[2], g1.Data4[3],
+                 g1.Data4[4], g1.Data4[5], g1.Data4[6], g1.Data4[7],
+                 static_cast<unsigned long long>(a2));
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE Slot11(uint64_t a0, uint64_t a1, uint64_t a2) {
+        (void)a1; (void)a2;
+        OBS_INFO("vfs", "IDStorageFactory::Slot11(0x%llx) -> S_OK", static_cast<unsigned long long>(a0));
         return S_OK;
     }
 };
