@@ -32,6 +32,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -1886,6 +1887,74 @@ struct ComProxy {
 std::mutex g_proxy_set_mu;
 std::unordered_set<uintptr_t> g_proxy_set;
 
+// Xbox page-pool registry (device slot 74 RegisterPagePoolX / 75 UnregisterPagePoolX).
+// Registration locks a pool's physical pages (already mapped by the guest via XMem)
+// and returns an opaque handle whose only documented use is unregistration. We don't
+// own the pages, so we just remember the pool and hand back a non-null handle; the
+// pool base doubles as the handle (valid address, unique, idempotent on re-register).
+struct XbPagePool { uint64_t addr; uint64_t pageCount; };
+std::mutex g_pagepool_mu;
+std::unordered_map<uint64_t /*handle==addr*/, XbPagePool> g_pagepools;
+static bool PagePoolRegistered(uint64_t handle) {
+    std::lock_guard<std::mutex> lk(g_pagepool_mu);
+    return g_pagepools.find(handle) != g_pagepools.end();
+}
+
+// --- Placed-resource GPU-VA virtualization (device slot 133 CreatePlacedResourceX1) ---
+// The guest assigns each placed resource a GPU virtual address and tracks resources by
+// that VA; PC D3D12 assigns its own VAs. We register {guestVA -> resource,size}, return
+// the guest VA from GetGPUVirtualAddress (resource vtable slot 11), and translate guest
+// VAs back to PC VAs wherever the guest feeds one to the API (buffer views, root CBV/
+// SRV/UAV, etc.). Textures carry a guest VA too (returned by GGVA) but are addressed via
+// descriptors, so only buffers get a pcVA for range translation.
+struct PlacedRes { uint64_t guestVA; uint64_t size; ID3D12Resource* res; uint64_t pcVA; };
+std::mutex g_va_mu;
+std::map<uint64_t /*guestVA*/, PlacedRes> g_va_map;
+std::unordered_map<ID3D12Resource*, uint64_t> g_res_to_guestva;
+
+static void RegisterPlacedResource(uint64_t guestVA, ID3D12Resource* res) {
+    if (!res || !guestVA) return;
+    uint64_t size = 0x10000, pcVA = 0;
+    const D3D12_RESOURCE_DESC d = res->GetDesc();
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        size = d.Width ? d.Width : 0x10000;
+        pcVA = res->GetGPUVirtualAddress();
+    } else {
+        const uint64_t h = d.Height ? d.Height : 1;
+        const uint64_t a = d.DepthOrArraySize ? d.DepthOrArraySize : 1;
+        size = d.Width * h * a * 4ull; // rough footprint; textures aren't VA-addressed
+        if (!size) size = 0x10000;
+    }
+    std::lock_guard<std::mutex> lk(g_va_mu);
+    g_va_map[guestVA] = PlacedRes{guestVA, size, res, pcVA};
+    g_res_to_guestva[res] = guestVA;
+}
+static uint64_t LookupGuestVa(ID3D12Resource* res) {
+    std::lock_guard<std::mutex> lk(g_va_mu);
+    const auto it = g_res_to_guestva.find(res);
+    return (it != g_res_to_guestva.end()) ? it->second : 0;
+}
+// guest GPU VA -> PC GPU VA; passthrough if the VA isn't a known placed buffer.
+static uint64_t TranslateGuestGpuVa(uint64_t guestVA) {
+    if (!guestVA) return 0;
+    std::lock_guard<std::mutex> lk(g_va_mu);
+    if (g_va_map.empty()) return guestVA;
+    auto it = g_va_map.upper_bound(guestVA);
+    if (it == g_va_map.begin()) return guestVA;
+    --it;
+    const PlacedRes& e = it->second;
+    if (e.pcVA && guestVA >= e.guestVA && guestVA < e.guestVA + e.size)
+        return e.pcVA + (guestVA - e.guestVA);
+    return guestVA;
+}
+// resource vtable slot 11 (ID3D12Resource::GetGPUVirtualAddress): return the guest VA
+// for placed resources, else the real PC VA.
+D3D12_GPU_VIRTUAL_ADDRESS WINAPI Hle_Resource_GetGPUVirtualAddress(IUnknown* real_res) {
+    auto* r = static_cast<ID3D12Resource*>(real_res);
+    const uint64_t gva = LookupGuestVa(r);
+    return gva ? gva : r->GetGPUVirtualAddress();
+}
+
 ComProxy* AsComProxy(uint64_t addr) {
     if (addr < 0x10000ull || (addr & 7u) != 0) return nullptr;
     std::lock_guard<std::mutex> lk(g_proxy_set_mu);
@@ -1906,6 +1975,7 @@ void* g_device_proxy_vtbl[kMaxDeviceProxySlots]{};
 void* WrapComProxy(void* raw_obj, const char* iface_name, uint32_t max_slots);
 
 static bool SafeReadMem(uint64_t addr, void* out, size_t n);
+static bool PtrWritable(uint64_t p);
 
 struct DescHeapMeta {
     IUnknown* real_heap = nullptr;
@@ -1927,6 +1997,37 @@ uint64_t TranslateGuestCpuHandle(uint64_t h) {
         }
     }
     return h;
+}
+
+// Device slot 61 = CreateSamplerX(const D3D12_SAMPLER_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE).
+// dest is already guest->host translated by the dispatcher. Forward to real CreateSampler.
+HRESULT WINAPI Hle_Device_CreateSamplerX(IUnknown* real_dev,
+                                         const D3D12_SAMPLER_DESC* desc,
+                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    if (desc) static_cast<ID3D12Device*>(real_dev)->CreateSampler(desc, dest);
+    return S_OK;
+}
+
+// Device slot 17 = CreateConstantBufferView(pDesc{BufferLocation (GPU VA), SizeInBytes}, dest).
+// Consumer-point VA translation: the guest's BufferLocation is a guest GPU VA (what we hand back
+// from GetGPUVirtualAddress), so translate it to the real PC VA before the driver records the
+// descriptor. Passing an unmapped guest VA to the real driver removes/hangs the device.
+void WINAPI Hle_Device_CreateConstantBufferView(IUnknown* real_dev,
+                                                const D3D12_CONSTANT_BUFFER_VIEW_DESC* guest_desc,
+                                                D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto* dev = static_cast<ID3D12Device*>(real_dev);
+    D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
+    if (guest_desc && SafeReadMem(reinterpret_cast<uint64_t>(guest_desc), &d, sizeof(d))) {
+        const uint64_t gva = d.BufferLocation;
+        const uint64_t pva = TranslateGuestGpuVa(gva);
+        // If the VA is unknown (translation passed it through unchanged and it isn't already a
+        // real VA), bind a null CBV instead of a bogus one — safer than hanging the device.
+        if (pva == gva && gva != 0) { dev->CreateConstantBufferView(nullptr, dest); return; }
+        d.BufferLocation = pva;
+        dev->CreateConstantBufferView(&d, dest);
+    } else {
+        dev->CreateConstantBufferView(nullptr, dest);
+    }
 }
 
 HRESULT WINAPI Hle_Device_CreateShaderResourceViewX(IUnknown* real_dev,
@@ -2086,6 +2187,63 @@ D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Hle_Device_GetResourceAllocationInfo(
     return out_info;
 }
 
+// Device slot 108 = ID3D12Device8::GetResourceAllocationInfo2 (Xbox C-style sret:
+// RCX=retbuf, RDX=pDevice, R8=mask, R9=numDescs, [rsp+28]=pDescs1, [rsp+30]=pAllocInfo1).
+// After the dispatcher's sret-swap the params land as (real_dev, out_info, mask,
+// numDescs, descs, out_info1) — same shape as slot 25 plus the per-resource out-array.
+// We size against the host device (correct for the host resources we actually create),
+// laying resources out struct-style (each padded to its own alignment, in array order).
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Hle_Device_GetResourceAllocationInfo2(
+    IUnknown* real_dev, D3D12_RESOURCE_ALLOCATION_INFO* out_info,
+    UINT visible_mask, UINT num_descs, const D3D12_RESOURCE_DESC* descs,
+    D3D12_RESOURCE_ALLOCATION_INFO1* out_info1) {
+    if (!out_info) return nullptr;
+    auto* dev = static_cast<ID3D12Device*>(real_dev);
+    if (out_info1 && !PtrWritable(reinterpret_cast<uint64_t>(out_info1))) out_info1 = nullptr;
+    D3D12_RESOURCE_ALLOCATION_INFO agg{0, 0};
+    if (descs && num_descs > 0 && num_descs <= 64) {
+        UINT64 offset = 0, maxAlign = 0;
+        for (UINT i = 0; i < num_descs; ++i) {
+            const D3D12_RESOURCE_DESC clean = SanitizeXboxResourceDesc(descs[i]); // reads DESC1 prefix
+            D3D12_RESOURCE_ALLOCATION_INFO one = dev->GetResourceAllocationInfo(visible_mask, 1, &clean);
+            if (one.SizeInBytes == UINT64_MAX || one.Alignment == 0) {
+                const UINT64 w = clean.Width ? clean.Width : 1;
+                const UINT64 h = clean.Height ? clean.Height : 1;
+                const UINT64 z = (clean.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && clean.DepthOrArraySize)
+                                     ? clean.DepthOrArraySize : 1;
+                const UINT64 slices = (clean.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D && clean.DepthOrArraySize)
+                                          ? clean.DepthOrArraySize : 1;
+                const UINT64 approx = (clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+                                          ? w : (w * h * z * slices * 4ull);
+                one.SizeInBytes = (approx + 65535ull) & ~65535ull;
+                one.Alignment = 65536ull;
+            }
+            if (one.Alignment > maxAlign) maxAlign = one.Alignment;
+            offset = (offset + one.Alignment - 1) & ~(one.Alignment - 1);
+            if (out_info1) {
+                out_info1[i].Offset = offset;
+                out_info1[i].Alignment = one.Alignment;
+                out_info1[i].SizeInBytes = one.SizeInBytes;
+            }
+            offset += one.SizeInBytes;
+        }
+        agg.Alignment = maxAlign ? maxAlign : 65536ull;
+        agg.SizeInBytes = (offset + agg.Alignment - 1) & ~(agg.Alignment - 1);
+        OBS_INFO("d3d12_xs",
+                 "GetResourceAllocationInfo2(n=%u d0={dim=%d w=%llu h=%u fmt=%d flags=0x%x} out1=%p) -> size=0x%llx align=0x%llx",
+                 num_descs, static_cast<int>(descs[0].Dimension),
+                 static_cast<unsigned long long>(descs[0].Width), descs[0].Height,
+                 static_cast<int>(descs[0].Format), static_cast<unsigned>(descs[0].Flags),
+                 static_cast<void*>(out_info1),
+                 static_cast<unsigned long long>(agg.SizeInBytes),
+                 static_cast<unsigned long long>(agg.Alignment));
+    } else {
+        agg = dev->GetResourceAllocationInfo(visible_mask, num_descs, descs);
+    }
+    *out_info = agg;
+    return out_info;
+}
+
 uint64_t WINAPI Hle_DescHeap_GetCpuStart(IUnknown* real_heap) {
     {
         std::lock_guard<std::mutex> lk(g_desc_heap_mu);
@@ -2153,6 +2311,21 @@ void WINAPI Hle_CmdList_SetDescriptorHeaps(IUnknown* real_list, UINT num_heaps,
         unwrapped[i] = h;
     }
     static_cast<ID3D12GraphicsCommandList*>(real_list)->SetDescriptorHeaps(count, unwrapped);
+}
+
+// Xbox ID3D12GraphicsCommandList slot 139 = ResetX(pAllocator, pInitialState /*opt*/, Flags).
+// We must actually reset the underlying PC command list, else subsequent recording calls we
+// forward run against a mis-stated (still-closed) list. Pass null initial state (valid for
+// Reset) to avoid our dummy-PSO standins; the guest sets the real PSO later via SetPipelineState.
+HRESULT WINAPI Hle_CmdList_ResetX(IUnknown* real_list, ID3D12CommandAllocator* alloc,
+                                  ID3D12PipelineState* /*pso*/, uint64_t /*flags*/) {
+    if (ComProxy* apx = AsComProxy(reinterpret_cast<uintptr_t>(alloc)))
+        alloc = reinterpret_cast<ID3D12CommandAllocator*>(apx->real);
+    HRESULT hr = static_cast<ID3D12GraphicsCommandList*>(real_list)->Reset(alloc, nullptr);
+    if (FAILED(hr))
+        OBS_WARN("d3d12_xs", "CmdList ResetX -> hr=0x%08lx (alloc=%p)",
+                 static_cast<unsigned long>(hr), static_cast<void*>(alloc));
+    return hr;
 }
 
 HRESULT WINAPI Hle_Device_SetFrameIntervalX(IUnknown* real_dev, void* pOutput, UINT frame_interval_us,
@@ -2431,8 +2604,36 @@ uint64_t SanitizeComResourceArg(uint64_t ptr, const char* tag) {
         return reinterpret_cast<uintptr_t>(px->real);
     }
     if (ptr < 0x10000ull || (ptr & 7u) != 0) {
-        OBS_WARN("d3d12_xs", "%s: non-aligned/low pResource=0x%llx -> clamping to nullptr",
-                 tag, static_cast<unsigned long long>(ptr));
+        // DIAG (classify-only, no behavior change): is this a tagged proxy pointer
+        // (aligned proxy with low bits set), and what memory region does it live in?
+        uint64_t masked = ptr & ~7ull;
+        bool masked_is_proxy = (AsComProxy(masked) != nullptr);
+        MEMORY_BASIC_INFORMATION dmbi{};
+        uintptr_t alloc_base = 0; unsigned long rstate = 0, rtype = 0, rprot = 0;
+        if (::VirtualQuery(reinterpret_cast<const void*>(ptr), &dmbi, sizeof(dmbi)) != 0) {
+            alloc_base = reinterpret_cast<uintptr_t>(dmbi.AllocationBase);
+            rstate = dmbi.State; rtype = dmbi.Type; rprot = dmbi.Protect;
+        }
+        char modname[MAX_PATH] = {0};
+        if (alloc_base) {
+            ::GetModuleFileNameA(reinterpret_cast<HMODULE>(alloc_base), modname, MAX_PATH);
+        }
+        // DIAG: dump bytes at the pointer. If it's a string literal in .rdata,
+        // this reveals it as readable text (confirms a misread-struct / iface-field leak).
+        char content[49] = {0};
+        unsigned char raw[48] = {0};
+        if (SafeReadMem(ptr, raw, sizeof(raw))) {
+            for (int i = 0; i < 48; ++i)
+                content[i] = (raw[i] >= 0x20 && raw[i] < 0x7f) ? static_cast<char>(raw[i]) : '.';
+        }
+        OBS_WARN("d3d12_xs",
+                 "%s: non-aligned/low pResource=0x%llx (masked=0x%llx masked_is_proxy=%d "
+                 "region{alloc_base=0x%llx off=0x%llx state=0x%lx type=0x%lx prot=0x%lx mod='%s'} content='%s') -> clamping to nullptr",
+                 tag, static_cast<unsigned long long>(ptr),
+                 static_cast<unsigned long long>(masked), masked_is_proxy ? 1 : 0,
+                 static_cast<unsigned long long>(alloc_base),
+                 static_cast<unsigned long long>(ptr - alloc_base), rstate, rtype, rprot,
+                 modname[0] ? modname : "(guest-mapped/unknown)", content);
         return 0;
     }
     MEMORY_BASIC_INFORMATION mbi{};
@@ -2453,6 +2654,161 @@ uint64_t SanitizeComResourceArg(uint64_t ptr, const char* tag) {
         return 0;
     }
     return ptr;
+}
+
+// ---- live self-image pointer tripwire (diagnostic only) ---------------------
+// Catches the moment a pointer into *our own* loader image (xbsx_run.exe) shows
+// up in guest-visible memory crossing the COM boundary, with a backtrace into
+// our code so we can see which HLE call emitted it.
+static uintptr_t SelfModuleBase() {
+    static uintptr_t base = reinterpret_cast<uintptr_t>(::GetModuleHandleW(nullptr));
+    return base;
+}
+static bool PtrInSelfImage(uint64_t p) {
+    if (p < 0x10000ull) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (::VirtualQuery(reinterpret_cast<const void*>(p), &mbi, sizeof(mbi)) == 0) return false;
+    return reinterpret_cast<uintptr_t>(mbi.AllocationBase) == SelfModuleBase() &&
+           mbi.Type == MEM_IMAGE;
+}
+static int g_selfptr_hits = 0;
+static void LogSelfBacktrace(const char* where, uint32_t slot, uint64_t found,
+                             uint64_t src_addr, int src_index) {
+    void* frames[24]{};
+    USHORT n = ::RtlCaptureStackBackTrace(1, 24, frames, nullptr);
+    char bt[600]; size_t o = 0; bt[0] = 0;
+    const uintptr_t base = SelfModuleBase();
+    for (USHORT i = 0; i < n && o + 28 < sizeof(bt); ++i) {
+        uintptr_t fa = reinterpret_cast<uintptr_t>(frames[i]);
+        MEMORY_BASIC_INFORMATION fm{};
+        bool self = (::VirtualQuery(frames[i], &fm, sizeof(fm)) != 0 &&
+                     reinterpret_cast<uintptr_t>(fm.AllocationBase) == base);
+        int w = std::snprintf(bt + o, sizeof(bt) - o, self ? "self+0x%llx " : "0x%llx ",
+                              self ? (unsigned long long)(fa - base) : (unsigned long long)fa);
+        if (w > 0) o += static_cast<size_t>(w);
+    }
+    OBS_WARN("d3d12_xs",
+             "SELFPTR TRIPWIRE: %s slot=%u found=0x%llx at qword[%d] of buf=0x%llx bt: %s",
+             where, slot, static_cast<unsigned long long>(found),
+             src_index, static_cast<unsigned long long>(src_addr), bt);
+}
+static void ScanGuestBufForSelfPtr(uint64_t addr, int qwords, const char* where, uint32_t slot) {
+    if (g_selfptr_hits >= 24) return;
+    if (addr < 0x10000ull || addr >= 0x7ff000000000ull) return; // skip null & our own image range
+    for (int i = 0; i < qwords; ++i) {
+        uint64_t v = 0;
+        if (!SafeReadMem(addr + static_cast<uint64_t>(i) * 8, &v, sizeof(v))) break;
+        if (PtrInSelfImage(v)) {
+            ++g_selfptr_hits;
+            LogSelfBacktrace(where, slot, v, addr, i);
+            if (g_selfptr_hits >= 24) break;
+        }
+    }
+}
+// deferred readback: remember last device call's buffers, re-scan them next call
+// (after the real method has written its out-params).
+static uint64_t g_prev_bufs[8]{}; static uint32_t g_prev_slot = 0; static bool g_have_prev = false;
+
+// ---- Xbox resource-creation standins (device slots 127/133) -----------------
+static bool PtrWritable(uint64_t p) {
+    if (p < 0x10000ull) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (::VirtualQuery(reinterpret_cast<const void*>(p), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD base = mbi.Protect & 0xffu;
+    const bool writable = (base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
+                           base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY);
+    return writable && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+}
+static bool IsResourceIID(const IID& g) {
+    if (IsEqualGUID(g, __uuidof(ID3D12Resource))) return true;
+#ifdef __ID3D12Resource1_INTERFACE_DEFINED__
+    if (IsEqualGUID(g, __uuidof(ID3D12Resource1))) return true;
+#endif
+#ifdef __ID3D12Resource2_INTERFACE_DEFINED__
+    if (IsEqualGUID(g, __uuidof(ID3D12Resource2))) return true;
+#endif
+    return false;
+}
+// Create a plain committed resource to stand in for an Xbox resource-create.
+// Writes the REAL ID3D12Resource* into *ppv (SanitizeComResourceArg accepts it).
+static HRESULT CreateResourceStandin(uint64_t real_dev, uint64_t heap_props_ptr,
+                                     uint64_t desc_ptr, uint64_t clear_ptr,
+                                     const IID& riid, void** ppv,
+                                     const char* tag, uint64_t extra) {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    D3D12_RESOURCE_DESC desc{};
+    if (!SafeReadMem(desc_ptr, &desc, sizeof(desc))) return E_INVALIDARG; // reads DESC1 common prefix too
+    // Normalize the Xbox desc to a desktop-valid one: strip Xbox-specific
+    // RESOURCE_FLAG bits (desktop rejects anything outside 0x1FF), fix sample
+    // count, and enforce buffer/texture layout invariants.
+    const unsigned raw_flags = static_cast<unsigned>(desc.Flags);
+    desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(raw_flags & 0x1FFu);
+    if (desc.SampleDesc.Count == 0) desc.SampleDesc.Count = 1;
+    // The guest supplies its own placed-resource alignment (e.g. 0x400000 / 4MB for its tiling
+    // model). That is invalid for a committed, non-MSAA desktop resource and makes
+    // CreateCommittedResource fail with 0x887a0005. Let D3D12 choose: 0 -> 64KB normally, 4MB for
+    // genuine MSAA (SampleDesc.Count > 1).
+    desc.Alignment = 0;
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        desc.Height = 1; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN; desc.SampleDesc.Count = 1; desc.SampleDesc.Quality = 0;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(desc.Flags &
+            ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+    } else {
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN; // let the driver choose tiling
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    if (heap_props_ptr == 0 || !SafeReadMem(heap_props_ptr, &hp, sizeof(hp)) || hp.Type == 0)
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hp.CreationNodeMask = hp.CreationNodeMask ? hp.CreationNodeMask : 1;
+    hp.VisibleNodeMask  = hp.VisibleNodeMask  ? hp.VisibleNodeMask  : 1;
+    (void)clear_ptr; // skip optimized-clear (avoids clear-format mismatch failures)
+    auto* dev = static_cast<ID3D12Device*>(reinterpret_cast<IUnknown*>(real_dev));
+    const unsigned samp = desc.SampleDesc.Count;
+    HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+                                              D3D12_RESOURCE_STATE_COMMON, nullptr, riid, ppv);
+    // The guest's MSAA render-target / depth descs (SampleDesc.Count>1, 4MB-aligned) can be
+    // rejected by the desktop driver (0x887a0005). Returning a null resource makes the guest
+    // null-deref downstream, so fall back to a single-sample resource: the guest gets a valid
+    // object to bind/track even if multisampling is lost. Retry progressively simpler descs.
+    if (FAILED(hr) && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        D3D12_RESOURCE_DESC d2 = desc;
+        d2.SampleDesc.Count = 1; d2.SampleDesc.Quality = 0; d2.Alignment = 0;
+        hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d2,
+                                          D3D12_RESOURCE_STATE_COMMON, nullptr, riid, ppv);
+        if (FAILED(hr)) { // last resort: drop RT/DS flags too
+            d2.Flags = static_cast<D3D12_RESOURCE_FLAGS>(d2.Flags &
+                ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+            hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d2,
+                                              D3D12_RESOURCE_STATE_COMMON, nullptr, riid, ppv);
+        }
+        if (SUCCEEDED(hr)) desc = d2;
+        if (FAILED(hr)) {
+            const HRESULT drr = dev->GetDeviceRemovedReason();
+            OBS_WARN("d3d12_xs", "%s standin fallback still failed hr=0x%08lx; DeviceRemovedReason=0x%08lx",
+                     tag, static_cast<unsigned long>(hr), static_cast<unsigned long>(drr));
+        }
+    }
+    OBS_INFO("d3d12_xs",
+             "%s(dim=%d w=%llu h=%u fmt=%d samp=%u rawflags=0x%x->0x%x heap=%d extra=0x%llx) -> hr=0x%08lx res=%p",
+             tag, static_cast<int>(desc.Dimension), static_cast<unsigned long long>(desc.Width),
+             desc.Height, static_cast<int>(desc.Format), samp, raw_flags, static_cast<unsigned>(desc.Flags),
+             static_cast<int>(hp.Type), static_cast<unsigned long long>(extra),
+             static_cast<unsigned long>(hr), *ppv);
+    return hr;
+}
+// Locate riid/ppv in an arg list by scanning for the resource IID, ppv = next arg.
+// Returns the arg index of riid, or -1. Keeps us robust to signature uncertainty.
+static int FindResourceRiidPpv(uint64_t* io_args, int lo, int hi) {
+    for (int k = lo; k <= hi; ++k) {
+        IID g{};
+        if (SafeReadMem(io_args[k], &g, sizeof(g)) && IsResourceIID(g) && PtrWritable(io_args[k + 1]))
+            return k;
+    }
+    return -1;
 }
 
 void* __stdcall PrepareComSlotCall(uint32_t slot, uint64_t* io_args) {
@@ -2479,6 +2835,21 @@ void* __stdcall PrepareComSlotCall(uint32_t slot, uint64_t* io_args) {
         OBS_ERROR("d3d12_xs", "ComProxy::Slot[%u] called with non-proxy rcx=0x%llx rdx=0x%llx",
                   slot, static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1));
         return reinterpret_cast<void*>(&ComProxyNoopStub);
+    }
+
+    // One-shot: bracket the GPU-hang trigger by logging the first device-slot call at which the
+    // real D3D12 device is already in a removed/hung state (the trigger is the prior call/work).
+    {
+        static std::atomic<bool> s_devhung{false};
+        if (!s_devhung.load(std::memory_order_relaxed) && px->real &&
+            std::strcmp(px->iface, "ID3D12Device") == 0) {
+            const HRESULT drr = static_cast<ID3D12Device*>(px->real)->GetDeviceRemovedReason();
+            if (FAILED(drr)) {
+                s_devhung.store(true, std::memory_order_relaxed);
+                OBS_WARN("d3d12_xs", "DEVICE REMOVED first seen at Device::Slot[%u] drr=0x%08lx", slot,
+                         static_cast<unsigned long>(drr));
+            }
+        }
     }
 
     const bool is_noisy =
@@ -2512,12 +2883,34 @@ void* __stdcall PrepareComSlotCall(uint32_t slot, uint64_t* io_args) {
         }
     }
 
+    // --- self-image pointer tripwire (diagnostic) ---
+    if (std::strcmp(px->iface, "ID3D12Device") == 0) {
+        // 1) deferred: re-scan the PREVIOUS device call's buffers now that the
+        //    real method has written its out-params.
+        if (g_have_prev) {
+            for (int i = 0; i < 8; ++i)
+                ScanGuestBufForSelfPtr(g_prev_bufs[i], 8, "prev-outparam", g_prev_slot);
+        }
+        // 2) current: scan buffers the guest handed in (catches pre-populated structs).
+        ScanGuestBufForSelfPtr(a1, 24, "a1", slot);
+        ScanGuestBufForSelfPtr(a2, 8,  "a2", slot);
+        ScanGuestBufForSelfPtr(a3, 24, "a3", slot);
+        ScanGuestBufForSelfPtr(io_args[4], 8, "a4", slot);
+        g_prev_bufs[0] = a1; g_prev_bufs[1] = a2; g_prev_bufs[2] = a3;
+        g_prev_bufs[3] = io_args[4]; g_prev_bufs[4] = io_args[5];
+        g_prev_bufs[5] = io_args[6]; g_prev_bufs[6] = io_args[7]; g_prev_bufs[7] = io_args[8];
+        g_prev_slot = slot; g_have_prev = true;
+    }
+
     // Xbox d3d12_xs.h ID3D12Device extensions & wrappers
     if (std::strcmp(px->iface, "ID3D12Device") == 0) {
         if (slot == 0) return reinterpret_cast<void*>(&Hle_Device_QueryInterface);
         if (slot == 8) return reinterpret_cast<void*>(&Hle_Device_CreateCommandQueue);
         if (slot == 14) return reinterpret_cast<void*>(&Hle_Device_CreateDescriptorHeap);
-        if (slot == 17) io_args[2] = TranslateGuestCpuHandle(io_args[2]);
+        if (slot == 17) { // CreateConstantBufferView: translate dest handle + BufferLocation VA
+            io_args[2] = TranslateGuestCpuHandle(io_args[2]);
+            return reinterpret_cast<void*>(&Hle_Device_CreateConstantBufferView);
+        }
         if (slot == 18 || slot == 20 || slot == 21) {
             io_args[1] = SanitizeComResourceArg(io_args[1], (slot == 18) ? "CreateSRV" : (slot == 20) ? "CreateRTV" : "CreateDSV");
             io_args[3] = TranslateGuestCpuHandle(io_args[3]);
@@ -2534,6 +2927,7 @@ void* __stdcall PrepareComSlotCall(uint32_t slot, uint64_t* io_args) {
             io_args[3] = TranslateGuestCpuHandle(io_args[3]);
         }
         if (slot == 25 && sret_swapped) return reinterpret_cast<void*>(&Hle_Device_GetResourceAllocationInfo);
+        if (slot == 108 && sret_swapped) return reinterpret_cast<void*>(&Hle_Device_GetResourceAllocationInfo2); // Device8::GetResourceAllocationInfo2
         if (slot == 36) return reinterpret_cast<void*>(&Hle_Device_CreateFence);
         if (slot == 43 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Device_GetAdapterLuid);
         if (slot == 48 && !sret_swapped) {
@@ -2542,12 +2936,110 @@ void* __stdcall PrepareComSlotCall(uint32_t slot, uint64_t* io_args) {
                 return reinterpret_cast<void*>(&Hle_Device_CreateCommandQueueX);
             }
         }
+        if (slot == 61 && !sret_swapped) { // CreateSamplerX(pDesc, destHandle)
+            io_args[2] = TranslateGuestCpuHandle(io_args[2]);
+            return reinterpret_cast<void*>(&Hle_Device_CreateSamplerX);
+        }
         if (slot == 62 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Device_CreatePipelineStateX);
         if (slot == 70 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Device_CreateShaderResourceViewX);
         if (slot == 73 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Device_CreateCommandListX);
         if (slot == 78) return reinterpret_cast<void*>(&Hle_Device_SetFrameIntervalX);
         if (slot == 79) return reinterpret_cast<void*>(&Hle_Device_ScheduleFrameEventX);
         if (slot == 80) return reinterpret_cast<void*>(&Hle_Device_WaitFrameEventX);
+        // slot 74 = RegisterPagePoolX: a1=PagePoolAddress a2=PagePoolPageCount
+        //   a3=pPagePoolHandle(out). Locks the pool's (already-XMem-mapped) pages
+        //   and returns an opaque handle. We hand back the pool base as the handle
+        //   so later CopyPageMappingsX calls can confirm the pool is registered.
+        if (slot == 74 && !sret_swapped) {
+            const uint64_t addr  = io_args[1];
+            const uint64_t count = io_args[2];
+            const bool aligned64k = (addr != 0) && ((addr & 0xFFFFull) == 0);
+            if (aligned64k && count != 0 && PtrWritable(io_args[3])) {
+                {
+                    std::lock_guard<std::mutex> lk(g_pagepool_mu);
+                    g_pagepools[addr] = XbPagePool{addr, count}; // idempotent re-register
+                }
+                *reinterpret_cast<void**>(io_args[3]) = reinterpret_cast<void*>(addr);
+                OBS_INFO("d3d12_xs", "RegisterPagePoolX(addr=0x%llx pages=0x%llx) -> handle=0x%llx",
+                         static_cast<unsigned long long>(addr), static_cast<unsigned long long>(count),
+                         static_cast<unsigned long long>(addr));
+            } else {
+                OBS_WARN("d3d12_xs",
+                         "RegisterPagePoolX bad args (addr=0x%llx align64k=%d count=0x%llx handle=0x%llx) -> noop",
+                         static_cast<unsigned long long>(addr), aligned64k ? 1 : 0,
+                         static_cast<unsigned long long>(count), static_cast<unsigned long long>(io_args[3]));
+            }
+            return reinterpret_cast<void*>(&ComProxyNoopStub);
+        }
+        // slot 75 = UnregisterPagePoolX: a1=handle. Unlocks the pages; we forget it.
+        if (slot == 75 && !sret_swapped) {
+            std::lock_guard<std::mutex> lk(g_pagepool_mu);
+            g_pagepools.erase(io_args[1]);
+            return reinterpret_cast<void*>(&ComProxyNoopStub);
+        }
+        // slot 86 = CreatePipelineState (Device2, stream desc): a1=pDesc a2=riid
+        //   a3=ppv. Stand in with a dummy (non-null) PSO so the guest doesn't
+        //   deref a null pipeline state. Real stream-desc parsing is a TODO.
+        if (slot == 86 && !sret_swapped) {
+            if (PtrWritable(io_args[3])) {
+                void** ppv = reinterpret_cast<void**>(io_args[3]);
+                *ppv = static_cast<ID3D12PipelineState*>(
+                    new HleDummyPipelineState(reinterpret_cast<IUnknown*>(io_args[0])));
+                OBS_INFO("d3d12_xs", "CreatePipelineState(Device2 stream) -> dummy PSO %p", *ppv);
+            } else {
+                OBS_WARN("d3d12_xs", "CreatePipelineState(Device2): ppv(io_args[3]=0x%llx) not writable; noop",
+                         static_cast<unsigned long long>(io_args[3]));
+            }
+            return reinterpret_cast<void*>(&ComProxyNoopStub);
+        }
+        // slot 127 = CreateCommittedResource3 (Device10): standard arg layout.
+        //   io_args: [1]=pHeapProperties [2]=HeapFlags [3]=pDesc1 [4]=InitialLayout
+        //            [5]=pClearValue [6]=pProtectedSession [7]=NumCastableFormats
+        //            [8]=pCastableFormats [9]=riid [10]=ppvResource
+        if (slot == 127 && !sret_swapped) {
+            IID riid_local = __uuidof(ID3D12Resource);
+            if (PtrWritable(io_args[10])) {
+                (void)SafeReadMem(io_args[9], &riid_local, sizeof(riid_local));
+                CreateResourceStandin(io_args[0], io_args[1], io_args[3], io_args[5],
+                                      riid_local, reinterpret_cast<void**>(io_args[10]),
+                                      "CreateCommittedResource3", io_args[4]);
+            } else {
+                OBS_WARN("d3d12_xs", "CreateCommittedResource3: ppv(io_args[10]=0x%llx) not writable; noop",
+                         static_cast<unsigned long long>(io_args[10]));
+            }
+            return reinterpret_cast<void*>(&ComProxyNoopStub);
+        }
+        // slot 133 = CreatePlacedResourceX1 (Device11, Xbox): VA-placed. We stand
+        //   in with a committed resource (valid object; true VA aliasing is TODO).
+        //   io_args: [1]=GpuVirtualAddress [2]=pDesc [3]=InitialState [4]=pClearValue
+        //            then riid/ppv (positions auto-detected by scanning for the IID).
+        if (slot == 133 && !sret_swapped) {
+            int ridx = FindResourceRiidPpv(io_args, 5, 9);
+            if (ridx >= 0) {
+                IID riid_local{};
+                (void)SafeReadMem(io_args[ridx], &riid_local, sizeof(riid_local));
+                const uint64_t guestVA = io_args[1];
+                void* raw = nullptr;
+                const HRESULT hr = CreateResourceStandin(io_args[0], /*heap=default*/ 0, io_args[2],
+                                                         io_args[4], riid_local, &raw,
+                                                         "CreatePlacedResourceX1", guestVA);
+                void** guest_ppv = reinterpret_cast<void**>(io_args[ridx + 1]);
+                if (SUCCEEDED(hr) && raw) {
+                    // Register the guest VA, then hand the guest a proxy that reports that
+                    // VA from GetGPUVirtualAddress (so its VA bookkeeping/asserts pass).
+                    RegisterPlacedResource(guestVA, static_cast<ID3D12Resource*>(raw));
+                    *guest_ppv = WrapComProxy(raw, "ID3D12Resource", 15);
+                    OBS_INFO("d3d12_xs", "CreatePlacedResourceX1(va=0x%llx) -> res=%p proxy=%p",
+                             static_cast<unsigned long long>(guestVA), raw, *guest_ppv);
+                } else {
+                    *guest_ppv = raw;
+                }
+            } else {
+                OBS_WARN("d3d12_xs", "CreatePlacedResourceX1: riid/ppv not found in args[5..9]; noop (base_va=0x%llx)",
+                         static_cast<unsigned long long>(io_args[1]));
+            }
+            return reinterpret_cast<void*>(&ComProxyNoopStub);
+        }
     } else if (std::strcmp(px->iface, "ID3D12DescriptorHeap") == 0) {
         if (slot == 9 && !sret_swapped) return reinterpret_cast<void*>(&Hle_DescHeap_GetCpuStart);
         if (slot == 10 && !sret_swapped) return reinterpret_cast<void*>(&Hle_DescHeap_GetGpuStart);
@@ -2556,6 +3048,16 @@ void* __stdcall PrepareComSlotCall(uint32_t slot, uint64_t* io_args) {
         if (slot == 46) return reinterpret_cast<void*>(&Hle_CmdList_OMSetRenderTargets);
         if (slot == 47 || slot == 48) io_args[1] = TranslateGuestCpuHandle(io_args[1]);
         if (slot == 49 || slot == 50) io_args[2] = TranslateGuestCpuHandle(io_args[2]);
+        // Xbox-specific slots beyond the PC base vtable (>60). Handle explicitly so they never fall
+        // through to real_vtbl[slot] (Xbox layout != PC layout past here) nor the max_slots noop.
+        if (slot == 139) return reinterpret_cast<void*>(&Hle_CmdList_ResetX); // ResetX
+        // 71/72 Write32/64BitValueBottomOfPipeX, 131/132 Sync{Top,Bottom}OfPipeX: GPU-pipeline
+        // value-writes and cache syncs, void, no PC equivalent. Safe no-ops for HLE recording.
+        if (slot == 71 || slot == 72 || slot == 131 || slot == 132)
+            return reinterpret_cast<void*>(&ComProxyNoopStub);
+    } else if (std::strcmp(px->iface, "ID3D12Resource") == 0) {
+        // slot 11 = GetGPUVirtualAddress: report the guest-assigned VA for placed resources.
+        if (slot == 11 && !sret_swapped) return reinterpret_cast<void*>(&Hle_Resource_GetGPUVirtualAddress);
     }
 
     if (slot >= px->max_slots || !px->real_vtbl || !px->real_vtbl[slot]) {

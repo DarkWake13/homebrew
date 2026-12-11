@@ -694,6 +694,47 @@ static LONG FilterSeh(EXCEPTION_POINTERS* ep, GuestRunContext* ctx) {
 static GuestRunContext* g_veh_ctx = nullptr;
 static std::atomic<bool> g_veh_logged{false};
 
+// Decode the base GP register of the first memory operand of the x64 instruction at p.
+// Handles legacy prefixes, REX, 2/3-byte VEX, 0F/0F38/0F3A escapes, ModRM + SIB.
+// Returns a pointer to that register in C, or nullptr if there is no simple [base+...] operand.
+static uint64_t* DecodeMemBaseReg(const uint8_t* p, CONTEXT& C) {
+    bool rex_b = false;
+    for (;;) { // legacy prefixes
+        const uint8_t b = *p;
+        if (b==0xF0||b==0xF2||b==0xF3||b==0x2E||b==0x36||b==0x3E||b==0x26||
+            b==0x64||b==0x65||b==0x66||b==0x67) { ++p; continue; }
+        break;
+    }
+    const uint8_t b0 = *p;
+    if (b0==0xC5) {            // VEX2: C5 <byte1> opcode  (B,X implicitly 0)
+        p += 2; ++p;
+    } else if (b0==0xC4) {     // VEX3: C4 <byte1> <byte2> opcode ; VEX.B = inverted bit5 of byte1
+        rex_b = !(p[1] & 0x20);
+        p += 3; ++p;
+    } else {
+        if ((b0 & 0xF0)==0x40) { rex_b = (b0 & 0x01)!=0; ++p; }  // REX
+        if (*p==0x0F) { ++p; if (*p==0x38 || *p==0x3A) ++p; }    // 0F / 0F38 / 0F3A escape
+        ++p;                                                     // opcode
+    }
+    const uint8_t modrm = *p++;
+    const uint8_t mod = modrm >> 6, rm = modrm & 7;
+    if (mod==3) return nullptr;                 // register-direct, no memory operand
+    int base_idx;
+    if (rm==4) {                                // SIB
+        const uint8_t sib = *p++;
+        const uint8_t base = sib & 7;
+        if (base==5 && mod==0) return nullptr;  // disp32 with no base
+        base_idx = base | (rex_b?8:0);
+    } else if (rm==5 && mod==0) {
+        return nullptr;                         // RIP-relative
+    } else {
+        base_idx = rm | (rex_b?8:0);
+    }
+    uint64_t* gp[16] = {&C.Rax,&C.Rcx,&C.Rdx,&C.Rbx,&C.Rsp,&C.Rbp,&C.Rsi,&C.Rdi,
+                        &C.R8,&C.R9,&C.R10,&C.R11,&C.R12,&C.R13,&C.R14,&C.R15};
+    return (base_idx>=0 && base_idx<16) ? gp[base_idx] : nullptr;
+}
+
 static LONG CALLBACK OnVectoredDiag(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (g_safe_probe_depth.load(std::memory_order_relaxed) > 0) return EXCEPTION_CONTINUE_SEARCH;
@@ -706,11 +747,53 @@ static LONG CALLBACK OnVectoredDiag(EXCEPTION_POINTERS* ep) {
             uint64_t op = 0;
             if (SafeReadU64(reinterpret_cast<const uint64_t*>(rip), &op) && (op & 0xFFu) == 0xCCu) {
                 static std::atomic<int> g_guest_bp{0};
-                if (g_guest_bp.fetch_add(1) < 16) {
-                    OBS_WARN("loader", "guest __debugbreak() at rva=0x%llx rax=0x%llx -> continuing (+1)",
-                             static_cast<unsigned long long>(rip - eb),
-                             static_cast<unsigned long long>(ep->ContextRecord->Rax));
+                const int bpn = g_guest_bp.fetch_add(1);
+                if (bpn < 1000000) {
+                    if (bpn < 16 || (bpn % 4096) == 0)
+                        OBS_WARN("loader", "guest __debugbreak() #%d at rva=0x%llx rax=0x%llx -> continuing (+1)",
+                                 bpn, static_cast<unsigned long long>(rip - eb),
+                                 static_cast<unsigned long long>(ep->ContextRecord->Rax));
                     ep->ContextRecord->Rip += 1;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+        }
+    }
+    // Bounded experiment: survive guest null-pointer access violations by pointing the faulting
+    // base register at a scratch page and retrying the instruction, to trace how far boot gets past
+    // a semantic null deref we can't fix without guest symbols. Mirrors the bounded __debugbreak()
+    // continue above. Diagnostic only, and OFF by default: it corrupts the base register for
+    // downstream use so it cascades into wild accesses. Enable with XBSX_AV_SURVIVE=1.
+    static const bool s_av_survive = (::GetEnvironmentVariableA("XBSX_AV_SURVIVE", nullptr, 0) != 0);
+    if (s_av_survive && code == EXCEPTION_ACCESS_VIOLATION && ep->ContextRecord && g_veh_ctx && g_veh_ctx->exe &&
+        ep->ExceptionRecord->NumberParameters >= 2) {
+        const uint64_t fault = ep->ExceptionRecord->ExceptionInformation[1];
+        const uint64_t rip   = reinterpret_cast<uint64_t>(ep->ExceptionRecord->ExceptionAddress);
+        const uint64_t eb    = reinterpret_cast<uint64_t>(g_veh_ctx->exe->img.base);
+        // Only null-page faults from inside the guest image, and only register-base [reg] accesses
+        // where the fault address equals a GP register value (so we can identify the base safely).
+        if (fault < 0x10000ull && eb && rip >= eb && rip < eb + g_veh_ctx->exe->img.size) {
+            static std::atomic<int> g_guest_av{0};
+            static uint8_t* g_av_scratch = nullptr;
+            const int avn = g_guest_av.fetch_add(1);
+            if (avn < 4096) {
+                if (!g_av_scratch)
+                    g_av_scratch = static_cast<uint8_t*>(
+                        ::VirtualAlloc(nullptr, 0x100000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                auto& C = *ep->ContextRecord;
+                uint64_t* base = g_av_scratch ? DecodeMemBaseReg(
+                    reinterpret_cast<const uint8_t*>(rip), C) : nullptr;
+                // Only redirect a base register that is itself null/tiny (a genuine null-base deref),
+                // so we don't corrupt a wild but non-null pointer.
+                if (base && *base < 0x10000ull) {
+                    const uint64_t s = reinterpret_cast<uint64_t>(g_av_scratch) + 0x40000; // mid-buffer
+                    const uint64_t old = *base;
+                    *base = s - old;  // effective addr = (s-old)+old+index+disp lands inside scratch
+                    if (avn < 24 || (avn % 256) == 0)
+                        OBS_WARN("loader", "guest null-AV #%d at rva=0x%llx fault=0x%llx base=0x%llx -> redirect+retry",
+                                 avn, static_cast<unsigned long long>(rip - eb),
+                                 static_cast<unsigned long long>(fault),
+                                 static_cast<unsigned long long>(old));
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
             }

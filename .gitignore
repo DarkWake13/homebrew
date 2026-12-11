@@ -5,7 +5,10 @@ Cargo.lock
 out/
 .vs/
 *-logs/
+*-logs-*/
 xbsx-logs/
+*-stdout.txt
+*-stderr.txt
 pso-cache/
 pso-cache*/
 *.ini

@@ -297,6 +297,12 @@ if (WIN32 AND MSVC)
   add_dependencies(xbsx_bench xbsx_bench_implibs)
   set_property(TARGET xbsx_bench PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
   target_link_libraries(xbsx_bench PRIVATE ${XBSX_BENCH_LIBS})
+
+  # Unified-memory saturation stress guest (large resident pool + per-frame dirty streaming).
+  add_executable(xbsx_bench2 bench/xbsx_bench2_guest.cpp)
+  add_dependencies(xbsx_bench2 xbsx_bench_implibs)
+  set_property(TARGET xbsx_bench2 PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  target_link_libraries(xbsx_bench2 PRIVATE ${XBSX_BENCH_LIBS})
 endif()
 
 # Full emulator end-to-end integration test (cold + warm PSO cache via LoadAndRun).

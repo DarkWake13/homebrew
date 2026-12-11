@@ -16,6 +16,7 @@
 #include <d3d12.h>
 
 #include "platform/hle_registry.h"
+#include "platform/tiny_inflate.h"
 #include "observability/trace.h"
 #include "vfs/vfs.h"
 
@@ -543,8 +544,107 @@ struct XbsxDsStatusArray : public IUnknown {
     }
 };
 
+// --- DirectStorage request servicing (the emulator's own job: transport the bytes the guest
+// asks for from the opened .rpf file into the request's destination). Xbox DSTORAGE_REQUEST
+// layout (dstorage_xs.h / GDK 261000):
+//   @0  DSTORAGE_REQUEST_OPTIONS Options (u64 bitfield)
+//   @8  union { void* Destination; struct{ PULONG_PTR DestinationPageArray; UINT16 DestinationPageOffset; } }
+//   @24 UINT32 DestinationSize
+//   @32 union { struct{ IDStorageFileX* File; UINT64 FileOffset; }; void* Source; ... }
+//   @48 UINT32 SourceSize   @52 UINT32 IntermediateSize   @56 UINT64 CancellationTag   @64 const char* Name
+// Options bits: ZlibDecompress:1, BcpackMode:4, SwizzleMode:16, DestinationIsPhysicalPages:1,
+//               SourceType:1 (0=FILE,1=MEMORY), SourceIsPhysicalPages:1.
+static std::atomic<uint64_t> g_ds_reads{0};
+static std::atomic<uint64_t> g_ds_unhandled{0};
+
+struct DsReqDecoded {
+    uint64_t    opts    = 0;
+    void*       dest    = nullptr;
+    uint32_t    dstSize = 0;
+    XbsxDsFile* file    = nullptr;
+    uint64_t    fileOff = 0;
+    uint32_t    srcSize = 0;
+    uint64_t    raw[10] = {};
+    bool        ok      = false;
+};
+static DsReqDecoded DecodeDsRequest(const void* req) {
+    DsReqDecoded r{};
+    if (!req || reinterpret_cast<uintptr_t>(req) < 0x10000ull) return r;
+    __try {
+        const uint8_t* p = static_cast<const uint8_t*>(req);
+        for (int i = 0; i < 10; ++i) r.raw[i] = *reinterpret_cast<const uint64_t*>(p + i * 8);
+        r.opts    = *reinterpret_cast<const uint64_t*>(p + 0);
+        r.dest    = *reinterpret_cast<void* const*>(p + 8);
+        r.dstSize = *reinterpret_cast<const uint32_t*>(p + 24);
+        r.file    = *reinterpret_cast<XbsxDsFile* const*>(p + 32);
+        r.fileOff = *reinterpret_cast<const uint64_t*>(p + 40);
+        r.srcSize = *reinterpret_cast<const uint32_t*>(p + 48);
+        r.ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { r.ok = false; }
+    return r;
+}
+static size_t DsReadInto(vfs::Handle h, uint64_t off, void* dst, size_t n) {
+    size_t got = 0;
+    __try { got = vfs::ReadAt(h, off, dst, n); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { got = 0; }
+    return got;
+}
+// Inflate `src` into guest memory `dest` under SEH (dest is guest-owned). No non-POD locals here.
+static int DsInflateGuarded(void* dest, unsigned long dstCap, const uint8_t* src,
+                            unsigned long srcLen, unsigned long* produced) {
+    int rc = -99; unsigned long dl = dstCap;
+    __try { rc = tinf::zlib_uncompress(dest, &dl, src, srcLen); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { rc = -98; dl = 0; }
+    *produced = dl;
+    return rc;
+}
+// Read `srcSize` zlib-compressed bytes from the file and inflate them into the destination.
+static int DsZlibInto(vfs::Handle h, uint64_t off, uint32_t srcSize, void* dest, uint32_t dstSize,
+                      unsigned long* produced) {
+    *produced = 0;
+    if (!dest || !srcSize || !dstSize) return -30;
+    std::vector<uint8_t> staging(srcSize);
+    const size_t got = DsReadInto(h, off, staging.data(), srcSize);
+    if (got == 0) return -31;
+    return DsInflateGuarded(dest, dstSize, staging.data(), static_cast<unsigned long>(got), produced);
+}
+
+// IDStorageQueueX1 / X2 shim. Vtable order must match dstorage_xs.h exactly
+// (GDK 261000): EnqueueRequest, EnqueueStatus, EnqueueSignal, Submit,
+// CancelRequestsWithTag, Close, GetErrorEvent, RetrieveErrorRecord, Query,
+// EnqueueSetEvent (X1), Query1 (X2).
 struct XbsxDsQueue : public IUnknown {
     std::atomic<ULONG> refs{1};
+    uint16_t    capacity = 0x80;
+    int8_t      priority = 0;
+    uint64_t    options  = 0;
+    const char* name     = nullptr;
+    HANDLE      errorEvent = nullptr;
+
+    void InitFromDesc1(uint64_t descPtr) {
+        if (descPtr < 0x10000ull) return;
+        __try {
+            const uint8_t* d = reinterpret_cast<const uint8_t*>(descPtr);
+            const uint16_t cap = *reinterpret_cast<const uint16_t*>(d + 8);
+            if (cap >= 0x80 && cap <= 0x2000) capacity = cap;
+            priority = *reinterpret_cast<const int8_t*>(d + 10);
+            name     = *reinterpret_cast<const char* const*>(d + 16);
+            options  = *reinterpret_cast<const uint64_t*>(d + 24);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    void WriteInfo(void* out) {
+        if (!out) return;
+        __try {
+            std::memset(out, 0, 48);
+            uint8_t* o = reinterpret_cast<uint8_t*>(out);
+            *reinterpret_cast<uint16_t*>(o + 8)     = capacity;          // echo DESC1 back
+            *reinterpret_cast<int8_t*>(o + 10)      = priority;
+            *reinterpret_cast<const char**>(o + 16) = name;
+            *reinterpret_cast<uint64_t*>(o + 24)    = options;
+            *reinterpret_cast<uint16_t*>(o + 32)    = static_cast<uint16_t>(capacity - 1); // EmptySlotCount (empty)
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** ppv) override {
         if (!ppv) return E_POINTER;
         *ppv = this; AddRef(); return S_OK;
@@ -552,42 +652,88 @@ struct XbsxDsQueue : public IUnknown {
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG r = --refs;
-        if (r == 0) delete this;
+        if (r == 0) { if (errorEvent) ::CloseHandle(errorEvent); delete this; }
         return r;
     }
+    // slot 3: service the request synchronously — read the file range into the destination.
     virtual void STDMETHODCALLTYPE EnqueueRequest(const void* req) {
         static std::atomic<uint32_t> cnt{0};
-        if (cnt.fetch_add(1) < 10) {
-            OBS_INFO("vfs", "IDStorageQueue::EnqueueRequest(req=%p)", req);
+        const uint32_t n = cnt.fetch_add(1);
+        const DsReqDecoded r = DecodeDsRequest(req);
+        if (!r.ok) {
+            if (n < 8) OBS_WARN("vfs", "IDStorageQueue::EnqueueRequest(req=%p) undecodable", req);
+            return;
+        }
+        const bool     zlib    = (r.opts & 0x1ull) != 0;
+        const uint32_t bcpack  = static_cast<uint32_t>((r.opts >> 1) & 0xFull);
+        const uint32_t swizzle = static_cast<uint32_t>((r.opts >> 5) & 0xFFFFull);
+        const bool     dstPhys = ((r.opts >> 21) & 0x1ull) != 0;
+        const uint32_t srcType = static_cast<uint32_t>((r.opts >> 22) & 0x1ull);
+        const bool     srcPhys = ((r.opts >> 23) & 0x1ull) != 0;
+        const bool fileMem = (srcType == 0) && r.file && (r.file->h != vfs::kInvalid) && r.dest &&
+                             !dstPhys && !srcPhys;
+        size_t got = 0; int zrc = 0; bool filled = false;
+        if (fileMem && !zlib && bcpack == 0 && swizzle == 0) {
+            // Uncompressed, plain-memory destination: copy the file range straight in.
+            got = DsReadInto(r.file->h, r.fileOff, r.dest, r.dstSize ? r.dstSize : r.srcSize);
+            filled = true;
+        } else if (fileMem && zlib && bcpack == 0 && swizzle == 0) {
+            // RFC1950 zlib: read compressed bytes, inflate into the destination.
+            unsigned long produced = 0;
+            zrc = DsZlibInto(r.file->h, r.fileOff, r.srcSize, r.dest, r.dstSize, &produced);
+            got = produced; filled = (zrc == 0);
+        }
+        if (filled) g_ds_reads.fetch_add(1); else g_ds_unhandled.fetch_add(1);
+        if (n < 16) {
+            OBS_INFO("vfs",
+                     "DS EnqueueRequest #%u src=%s file=%p off=0x%llx srcSz=%u dstSz=%u dest=%p "
+                     "zlib=%d bcp=%u swz=%u dphys=%d -> %s read=%zu zrc=%d",
+                     n, srcType == 0 ? "FILE" : "MEM", static_cast<void*>(r.file),
+                     static_cast<unsigned long long>(r.fileOff), r.srcSize, r.dstSize, r.dest,
+                     zlib ? 1 : 0, bcpack, swizzle, dstPhys ? 1 : 0, filled ? "FILLED" : "UNHANDLED", got, zrc);
+            if (n == 0)
+                OBS_INFO("vfs", "  DS req raw qwords: %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx",
+                         (unsigned long long)r.raw[0], (unsigned long long)r.raw[1],
+                         (unsigned long long)r.raw[2], (unsigned long long)r.raw[3],
+                         (unsigned long long)r.raw[4], (unsigned long long)r.raw[5],
+                         (unsigned long long)r.raw[6], (unsigned long long)r.raw[7],
+                         (unsigned long long)r.raw[8], (unsigned long long)r.raw[9]);
         }
     }
-    virtual void STDMETHODCALLTYPE EnqueueStatus(void* status, uint32_t index) {
-        (void)status; (void)index;
-        static std::atomic<uint32_t> cnt{0};
-        if (cnt.fetch_add(1) < 10) {
-            OBS_INFO("vfs", "IDStorageQueue::EnqueueStatus(idx=%u)", index);
-        }
+    // slot 4
+    virtual void STDMETHODCALLTYPE EnqueueStatus(void* statusArray, uint32_t index) {
+        (void)statusArray; (void)index;
     }
+    // slot 5
     virtual void STDMETHODCALLTYPE EnqueueSignal(ID3D12Fence* fence, uint64_t val) {
         if (fence) fence->Signal(val);
     }
+    // slot 6
+    virtual void STDMETHODCALLTYPE Submit() {
+        static std::atomic<uint32_t> cnt{0};
+        if (cnt.fetch_add(1) < 8) OBS_INFO("vfs", "IDStorageQueue::Submit()");
+    }
+    // slot 7
+    virtual void STDMETHODCALLTYPE CancelRequestsWithTag(uint64_t, uint64_t) {}
+    // slot 8
+    virtual void STDMETHODCALLTYPE Close() {}
+    // slot 9
+    virtual HANDLE STDMETHODCALLTYPE GetErrorEvent() {
+        if (!errorEvent) errorEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return errorEvent; // never signaled: we don't surface errors
+    }
+    // slot 10
+    virtual void STDMETHODCALLTYPE RetrieveErrorRecord(void* out) {
+        if (out) std::memset(out, 0, 64); // no error
+    }
+    // slot 11
+    virtual void STDMETHODCALLTYPE Query(void* out) { WriteInfo(out); }
+    // slot 12 (X1)
     virtual void STDMETHODCALLTYPE EnqueueSetEvent(HANDLE ev) {
         if (ev) ::SetEvent(ev);
     }
-    virtual void STDMETHODCALLTYPE Submit() {
-        static std::atomic<uint32_t> cnt{0};
-        if (cnt.fetch_add(1) < 10) {
-            OBS_INFO("vfs", "IDStorageQueue::Submit()");
-        }
-    }
-    virtual void STDMETHODCALLTYPE CancelRequestsWithTag(uint64_t, uint64_t) {}
-    virtual void STDMETHODCALLTYPE Close() {}
-    virtual void STDMETHODCALLTYPE RetrieveErrorRecord(void* out) {
-        if (out) std::memset(out, 0, 64);
-    }
-    virtual void STDMETHODCALLTYPE Query(void* info) {
-        if (info) std::memset(info, 0, 32);
-    }
+    // slot 13 (X2)
+    virtual void STDMETHODCALLTYPE Query1(void* out) { WriteInfo(out); }
 };
 
 struct XbsxDsFactory : public IUnknown {
@@ -632,48 +778,45 @@ struct XbsxDsFactory : public IUnknown {
         OBS_INFO("vfs", "IDStorageFactory::CreateStatusArray -> S_OK");
         return S_OK;
     }
+    // slot 6 = SetCpuAffinity(UINT64)  (was mislabeled SetDebugFlags)
+    virtual HRESULT STDMETHODCALLTYPE SetCpuAffinity(uint64_t affinity) {
+        OBS_INFO("vfs", "IDStorageFactory::SetCpuAffinity(0x%llx) -> S_OK",
+                 static_cast<unsigned long long>(affinity));
+        return S_OK;
+    }
+    // slot 7 = SetDebugFlags(UINT32)
     virtual HRESULT STDMETHODCALLTYPE SetDebugFlags(uint32_t f) {
         OBS_INFO("vfs", "IDStorageFactory::SetDebugFlags(0x%x) -> S_OK", f);
         return S_OK;
     }
-    virtual HRESULT STDMETHODCALLTYPE Slot07(uint64_t a0, uint64_t a1, uint64_t a2) {
-        (void)a1; (void)a2;
-        OBS_INFO("vfs", "IDStorageFactory::Slot07(0x%llx) -> S_OK", static_cast<unsigned long long>(a0));
-        return S_OK;
-    }
+    // slot 8 = SetStagingBufferSize
     virtual HRESULT STDMETHODCALLTYPE SetStagingBufferSize(uint32_t sz) {
         OBS_INFO("vfs", "IDStorageFactory::SetStagingBufferSize(0x%x) -> S_OK", sz);
         return S_OK;
     }
-    virtual HRESULT STDMETHODCALLTYPE Slot09(uint64_t a0, uint64_t a1, uint64_t a2) {
-        (void)a1; (void)a2;
-        OBS_INFO("vfs", "IDStorageFactory::Slot09(0x%llx) -> S_OK", static_cast<unsigned long long>(a0));
+    // slot 9 = GetStats (FactoryX1) — writes a DSTORAGE_FACTORY_STATS out-param
+    virtual HRESULT STDMETHODCALLTYPE GetStats(void* out) {
+        if (out) std::memset(out, 0, 32);
         return S_OK;
     }
-    virtual HRESULT STDMETHODCALLTYPE Slot10(uint64_t a0, uint64_t a1, uint64_t a2) {
-        uint64_t q0[4]{};
-        if (a0 >= 0x10000ull) {
-            __try { std::memcpy(q0, reinterpret_cast<const void*>(a0), sizeof(q0)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        }
-        GUID g1{};
-        if (a1 >= 0x10000ull) {
-            __try { std::memcpy(&g1, reinterpret_cast<const void*>(a1), sizeof(g1)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        }
-        OBS_INFO("vfs",
-                 "IDStorageFactory::Slot10(a0=0x%llx [*a0=%llx %llx %llx %llx] a1=0x%llx g={%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} a2=0x%llx) -> S_OK",
-                 static_cast<unsigned long long>(a0),
-                 static_cast<unsigned long long>(q0[0]), static_cast<unsigned long long>(q0[1]),
-                 static_cast<unsigned long long>(q0[2]), static_cast<unsigned long long>(q0[3]),
-                 static_cast<unsigned long long>(a1),
-                 static_cast<unsigned long>(g1.Data1), g1.Data2, g1.Data3,
-                 g1.Data4[0], g1.Data4[1], g1.Data4[2], g1.Data4[3],
-                 g1.Data4[4], g1.Data4[5], g1.Data4[6], g1.Data4[7],
-                 static_cast<unsigned long long>(a2));
+    // slot 10 = CreateQueue1(const DSTORAGE_QUEUE_DESC1*, REFIID, void** ppv) (FactoryX2)
+    virtual HRESULT STDMETHODCALLTYPE CreateQueue1(const void* desc, REFIID, void** ppv) {
+        if (!ppv) return E_POINTER;
+        auto* q = new XbsxDsQueue{};
+        q->InitFromDesc1(reinterpret_cast<uint64_t>(desc));
+        *ppv = q;
+        static std::atomic<uint32_t> cnt{0};
+        if (cnt.fetch_add(1) < 20)
+            OBS_INFO("vfs", "IDStorageFactory::CreateQueue1(cap=0x%x prio=%d opts=0x%llx) -> queue=%p",
+                     q->capacity, static_cast<int>(q->priority),
+                     static_cast<unsigned long long>(q->options), static_cast<void*>(q));
         return S_OK;
     }
+    // slot 11 = (no such slot in GDK 261000; newer runtime if called)
     virtual HRESULT STDMETHODCALLTYPE Slot11(uint64_t a0, uint64_t a1, uint64_t a2) {
         (void)a1; (void)a2;
-        OBS_INFO("vfs", "IDStorageFactory::Slot11(0x%llx) -> S_OK", static_cast<unsigned long long>(a0));
+        OBS_WARN("vfs", "IDStorageFactory::Slot11(0x%llx) -> S_OK (unknown, newer than GDK 261000)",
+                 static_cast<unsigned long long>(a0));
         return S_OK;
     }
 };
